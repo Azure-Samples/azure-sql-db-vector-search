@@ -9,6 +9,7 @@ import uuid
 import warnings
 import xml.etree.ElementTree as ET
 
+from auth import managed_identity_attributes
 from download import DEFAULT_DATA_DIR, SIZES
 
 
@@ -290,6 +291,8 @@ def run_repetition(connection, settings, columns, directory, repetition):
 
 def connect(args):
     import pyodbc
+    if sum(map(bool, (args.username, args.trusted_connection, args.managed_identity))) != 1:
+        raise ValueError("Choose exactly one SQL username, trusted connection, or managed identity.")
     if "ODBC Driver 18 for SQL Server" not in pyodbc.drivers():
         raise ValueError("Microsoft ODBC Driver 18 for SQL Server is required.")
     pyodbc.pooling = False
@@ -298,16 +301,19 @@ def connect(args):
                   "APP": "YFCC vector search benchmark", "ConnectRetryCount": "0"}
     if args.trusted_connection:
         attributes["Trusted_Connection"] = "yes"
-    else:
+    elif not args.managed_identity:
         attributes["UID"] = args.username
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             attributes["PWD"] = getpass.getpass("SQL password (not cached): ")
     connection_string = ";".join(key + "={" + value.replace("}", "}}") + "}" for key, value in attributes.items())
+    connection_options = {"attrs_before": managed_identity_attributes()} if args.managed_identity else {}
     try:
-        return pyodbc.connect(connection_string, autocommit=True, timeout=15)
+        return pyodbc.connect(connection_string, autocommit=True, timeout=15, **connection_options)
     except pyodbc.Error as error:
         raise RuntimeError(f"ODBC connection failed (SQLSTATE {str(error.args[0])[:5]}). Credentials were not logged.") from None
+    finally:
+        connection_options.clear()
 
 
 def preflight(connection, args, directory):
@@ -369,7 +375,8 @@ def run_search(args):
                     latency_source="timing SELECT statement-completed XEvent", fallback_verified=False,
                     cache_state="uncontrolled; validation and paired executions can warm pages",
                     execution_protocol="sequential latency SELECT followed by separate recall INSERT SELECT",
-                    credential_mode="windows" if args.trusted_connection else "hidden SQL password prompt")
+                    credential_mode="managed identity" if args.managed_identity else
+                                    ("windows" if args.trusted_connection else "hidden SQL password prompt"))
     write_json(directory / "settings.json", settings)
     write_json(directory / "manifest.json", manifest)
     connection = None
@@ -419,6 +426,8 @@ def main(argv=None):
     authentication = parser.add_mutually_exclusive_group(required=True)
     authentication.add_argument("--username")
     authentication.add_argument("--trusted-connection", action="store_true")
+    authentication.add_argument("--managed-identity", action="store_true",
+                                help="Use this Azure VM's system-assigned managed identity.")
     parser.add_argument("--trust-server-certificate", action="store_true")
     args = parser.parse_args(argv)
     try:

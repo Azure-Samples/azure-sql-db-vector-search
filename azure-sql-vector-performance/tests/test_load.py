@@ -1,6 +1,7 @@
 from contextlib import ExitStack, redirect_stdout
 import io
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark
+import auth
 import load
 
 
@@ -82,7 +84,9 @@ class LoadTests(unittest.TestCase):
             else:
                 self.assertEqual(script.name, "load-data.sql")
                 self.assertTrue(self.pending_chunk.is_file())
-                variables = dict(value.split("=", 1) for value in command[command.index("-v") + 1:])
+                variables = (dict(value.split("=", 1) for value in command[command.index("-v") + 1:])
+                             if "-v" in command else
+                             {name: kwargs["env"][name] for name in re.findall(r"\$\((\w+)\)", script.read_text())})
                 self.verifications.append(variables)
                 if len(self.verifications) == self.fail_verification:
                     raise subprocess.CalledProcessError(1, command)
@@ -188,6 +192,71 @@ class LoadTests(unittest.TestCase):
                 load.load_data(**{**self.args, "username": username, "trusted_connection": trusted_connection})
         self.run.assert_not_called()
         self.assertFalse(self.output_dir.exists())
+
+    def test_managed_identity_is_used_for_setup_every_import_and_every_verification(self):
+        self.bcp_help += " -G -P"
+        self.sqlcmd_help = "Version: 18.6.1.1\n" + self.sqlcmd_help.replace(" -v", "") + " -G -P"
+        with patch.object(load.sys, "platform", "linux"), \
+                patch.object(auth, "managed_identity_token", return_value=b"fixture") as token:
+            load.load_data(**{**self.args, "username": None, "managed_identity": True})
+        self.assertEqual(len(self.imports), 7)
+        self.assertEqual(token.call_count, 15)
+        for call in self.run.call_args_list:
+            command = call.args[0]
+            if "-S" in command:
+                self.assertIn("-G", command)
+                self.assertNotIn("-U", command)
+                self.assertNotIn("-T", command)
+                self.assertNotIn("-E", command)
+                self.assertNotIn("-v", command)
+                self.assertFalse(Path(command[command.index("-P") + 1]).exists())
+                if "-i" in command and Path(command[command.index("-i") + 1]).name == "create-table.sql":
+                    self.assertEqual(call.kwargs["env"]["DatasetSize"], "10M")
+                    self.assertEqual(call.kwargs["env"]["ExpectedDatabase"], "Vector Test")
+                    self.assertEqual(call.kwargs["env"]["DocumentDimensions"], "3")
+
+    def test_managed_identity_script_variables_override_only_the_child_environment(self):
+        environment = {"DatasetSize": "inherited", "untouched": "value"}
+        with patch.object(load, "run_sql_tool") as run:
+            load.run_sql_script(["sqlcmd", "-S", "server"], "setup.sql", {"DatasetSize": "10M"},
+                                environment, managed_identity=True)
+        self.assertEqual(environment, {"DatasetSize": "inherited", "untouched": "value"})
+        run.assert_called_once_with(["sqlcmd", "-S", "server", "-i", "setup.sql"],
+                                    {"DatasetSize": "10M", "untouched": "value"}, True)
+
+    def test_managed_identity_rejects_conflicting_auth_and_wsl_before_tools(self):
+        for options in ({"username": "sql_user"}, {"trusted_connection": True}, {"wsl": "Ubuntu"}):
+            with self.subTest(options=options), patch.object(load.sys, "platform", "linux"):
+                with self.assertRaises(ValueError):
+                    load.load_data(**{**self.args, "username": None, "managed_identity": True, **options})
+        self.run.assert_not_called()
+        self.assertFalse(self.output_dir.exists())
+
+    def test_managed_identity_rejects_native_windows_loading(self):
+        with patch.object(load.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "directly on Linux"):
+            load.load_data(**{**self.args, "username": None, "managed_identity": True})
+        self.run.assert_not_called()
+        self.assertFalse(self.output_dir.exists())
+
+    def test_managed_identity_requires_odbc_sqlcmd_with_token_options(self):
+        self.bcp_help += " -G -P"
+        for help_text in ("Version: v1.10.0 -G -P", "Version: 17.7.1.1 -G -P",
+                          "Version: 18.6.1.1 " + self.sqlcmd_help):
+            self.sqlcmd_help = help_text
+            with self.subTest(help_text=help_text), patch.object(load.sys, "platform", "linux"):
+                with self.assertRaises(ValueError):
+                    load.load_data(**{**self.args, "username": None, "managed_identity": True})
+        self.assertFalse(self.imports)
+        self.assertFalse(self.output_dir.exists())
+
+    def test_managed_identity_rejects_legacy_linux_z_flag_before_table_creation(self):
+        self.reported_version = "18.6.2.1"
+        self.bcp_help = self.bcp_help.replace("-z[0|1]", "-z") + " -G -P"
+        with patch.object(load.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "legacy -z-only"):
+            load.load_data(**{**self.args, "username": None, "managed_identity": True})
+        self.assertFalse(self.imports)
+        self.assertFalse(self.output_dir.exists())
+        self.assertTrue(all("-S" not in call.args[0] for call in self.run.call_args_list))
 
     def test_source_files_are_not_modified(self):
         before = {path: path.read_bytes() for path in self.dataset.glob("*.bin")}

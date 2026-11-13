@@ -178,6 +178,26 @@ class BuildTests(unittest.TestCase):
         self.driver.connect.assert_not_called()
         self.assertFalse(self.directory.exists())
 
+    def test_managed_identity_build_uses_token_attribute_without_password_prompt(self):
+        attributes = {1256: b"packed-fixture-token"}
+        with patch.object(build, "managed_identity_attributes", return_value=attributes) as token, \
+                patch.object(build.getpass, "getpass") as prompt:
+            result = build.build_index(**{**self.args, "trusted_connection": False, "managed_identity": True})
+        token.assert_called_once()
+        prompt.assert_not_called()
+        self.assertEqual(self.driver.connect.call_args.kwargs["attrs_before"], attributes)
+        connection_string = self.driver.connect.call_args.args[0]
+        for name in ("UID=", "PWD=", "Trusted_Connection=", "Authentication="):
+            self.assertNotIn(name, connection_string)
+        self.assertEqual(result["credential_mode"], "managed identity")
+        self.assertNotIn("packed-fixture-token", (self.directory / "result.json").read_text())
+
+    def test_managed_identity_rejects_conflicting_authentication_before_output(self):
+        with self.assertRaises(ValueError):
+            build.build_index(**self.args, managed_identity=True)
+        self.driver.connect.assert_not_called()
+        self.assertFalse(self.directory.exists())
+
     def test_incomplete_population_does_not_create(self):
         self.population["row_count"] = 9999999
         with self.assertRaisesRegex(ValueError, "non-null documents"):

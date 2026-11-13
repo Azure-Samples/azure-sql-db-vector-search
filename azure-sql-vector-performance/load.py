@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 
+from auth import run_sql_tool
 from download import DEFAULT_DATA_DIR, SIZES
 
 
@@ -37,7 +38,17 @@ def tool_path(path, wsl):
     return translated
 
 
-def check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection=False):
+def run_sql_script(command, script, variables, environment, managed_identity):
+    command = command + ["-i", script]
+    if managed_identity:
+        environment = {**environment, **variables}
+    else:
+        command += ["-v"] + [f"{name}={value}" for name, value in variables.items()]
+    return run_sql_tool(command, environment, managed_identity)
+
+
+def check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection=False,
+                managed_identity=False):
     version = subprocess.run(bcp_command + ["-v"], check=True, capture_output=True,
                              text=True, env=environment).stdout
     match = re.search(r"Version:\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\b", version, re.IGNORECASE)
@@ -45,12 +56,22 @@ def check_tools(bcp_command, sqlcmd_command, environment, trust_server_certifica
         raise ValueError("BCP must report version 18.6.1.1 or newer for native float32 vectors.")
     print(version.strip(), flush=True)
     bcp_help = subprocess.run(bcp_command, check=False, capture_output=True, text=True, env=environment)
+    if managed_identity and not re.search(r"-z\s*\[0\|1\]", bcp_help.stdout + bcp_help.stderr):
+        raise ValueError("Managed-identity loading requires BCP advertising -z[0|1], as in BCP 18.7.1.1. "
+                         "The legacy -z-only Linux client does not accept -z0.")
     sqlcmd_help = subprocess.run(sqlcmd_command + ["-?"], check=True, capture_output=True,
                                 text=True, env=environment)
+    if managed_identity:
+        sqlcmd_version = re.search(r"Version\s*:?\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\b",
+                                  sqlcmd_help.stdout + sqlcmd_help.stderr, re.IGNORECASE)
+        if not sqlcmd_version or tuple(map(int, sqlcmd_version.groups())) < (18, 0, 0, 0):
+            raise ValueError("Managed-identity loading requires ODBC sqlcmd 18 or newer, not Go sqlcmd.")
+    bcp_auth = ["-G", "-P"] if managed_identity else ["-T" if trusted_connection else "-U"]
+    sqlcmd_auth = ["-G", "-P"] if managed_identity else ["-E" if trusted_connection else "-U"]
     for name, result, options in (
-        ("BCP", bcp_help, ["-n", "-z", "-b", "-e", "-m", "-T" if trusted_connection else "-U"]
+        ("BCP", bcp_help, ["-n", "-z", "-b", "-e", "-m"] + bcp_auth
          + (["-u"] if trust_server_certificate else [])),
-        ("sqlcmd", sqlcmd_help, ["-S", "-d", "-E" if trusted_connection else "-U", "-b", "-i", "-v"]
+        ("sqlcmd", sqlcmd_help, ["-S", "-d", "-b", "-i"] + ([] if managed_identity else ["-v"]) + sqlcmd_auth
          + (["-C"] if trust_server_certificate else [])),
     ):
         help_text = result.stdout + result.stderr
@@ -132,11 +153,13 @@ def write_groundtruth_chunk(neighbors, distances, output, chunk_start, count, de
 
 
 def load_data(size, data_dir, server, database, username=None, wsl=None, bcp=None, sqlcmd=None, batch_size=10000,
-              trust_server_certificate=False, chunk_rows=100000, trusted_connection=False):
+              trust_server_certificate=False, chunk_rows=100000, trusted_connection=False, managed_identity=False):
     if size not in SIZES or batch_size < 1 or chunk_rows < 1:
         raise ValueError("Choose a supported size and positive chunk and batch sizes.")
-    if (username and trusted_connection) or (not username and not trusted_connection):
-        raise ValueError("Choose either a SQL username or a trusted connection, not both.")
+    if sum(map(bool, (username, trusted_connection, managed_identity))) != 1:
+        raise ValueError("Choose either a SQL username, a trusted connection, or managed identity; exactly one is required.")
+    if managed_identity and (wsl or sys.platform != "linux"):
+        raise ValueError("Run managed-identity loading directly on Linux, without the WSL wrapper.")
     dataset = Path(data_dir).resolve() / f"yfcc-images-{size}"
     output_dir = dataset / "bcp"
     if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
@@ -152,15 +175,15 @@ def load_data(size, data_dir, server, database, username=None, wsl=None, bcp=Non
     bcp_command = tool_command("bcp", bcp, wsl)
     sqlcmd_command = tool_command("sqlcmd", sqlcmd, wsl)
     connection = ["-S", server, "-d", database]
-    bcp_auth = ["-T"] if trusted_connection else ["-U", username]
-    sqlcmd_auth = ["-E"] if trusted_connection else ["-U", username]
+    bcp_auth = [] if managed_identity else (["-T"] if trusted_connection else ["-U", username])
+    sqlcmd_auth = [] if managed_identity else (["-E"] if trusted_connection else ["-U", username])
     bcp_options = connection + bcp_auth + ["-n", "-z0", "-b", str(batch_size), "-m", "1"]
     if trust_server_certificate:
         bcp_options.append("-u")
     environment = os.environ.copy()
     environment.pop("SQLCMDPASSWORD", None)
     environment.pop("OSQLPASSWORD", None)
-    check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection)
+    check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection, managed_identity)
     sqlcmd_command += connection + sqlcmd_auth + ["-b"] + (["-C"] if trust_server_certificate else [])
     create_script = tool_path(ROOT / "scripts/setup/create-table.sql", wsl)
     verify_script = tool_path(ROOT / "scripts/setup/load-data.sql", wsl)
@@ -173,14 +196,13 @@ def load_data(size, data_dir, server, database, username=None, wsl=None, bcp=Non
 
     print(f"Loading yfcc-images-{size} into {server}, database {database}", flush=True)
     print("Checking the SQL target and creating empty tables.", flush=True)
-    if not trusted_connection:
+    if username:
         print("Enter your SQL password at each tool prompt.", flush=True)
-    subprocess.run(
-        sqlcmd_command + ["-i", create_script, "-v", f"DatasetSize={size}",
-                          f"DocumentDimensions={shapes['base.bin'][1]}",
-                          f"QueryDimensions={shapes['queries.bin'][1]}",
-                          "ExpectedDatabase=" + database.replace("'", "''")],
-        check=True, env=environment,
+    run_sql_script(
+        sqlcmd_command, create_script,
+        {"DatasetSize": size, "DocumentDimensions": str(shapes["base.bin"][1]),
+         "QueryDimensions": str(shapes["queries.bin"][1]), "ExpectedDatabase": database.replace("'", "''")},
+        environment, managed_identity,
     )
 
     for filename, table in (("base.bin", "documents"), ("queries.bin", "queries"),
@@ -210,21 +232,20 @@ def load_data(size, data_dir, server, database, username=None, wsl=None, bcp=Non
 
                 with errors.open("xb"):
                     pass
-                subprocess.run(
+                run_sql_tool(
                     bcp_command + [f"dbo.yfcc_{size}_{table}", "in", tool_path(native_path, wsl),
                                    "-e", tool_path(errors, wsl)] + bcp_options,
-                    check=True, env=environment,
+                    environment, managed_identity,
                 )
                 if errors.stat().st_size:
                     raise ValueError(f"BCP reported rejected rows. Inspect {errors} and {native_path}.")
-                subprocess.run(
-                    sqlcmd_command + ["-i", verify_script, "-v", f"TableName=yfcc_{size}_{table}",
-                                      "IdColumn=" + ("query_id" if table == "groundtruth" else "id"),
-                                      f"FirstId={chunk_start}", f"EndId={chunk_end}",
-                                      f"ExpectedRows={count * rows_per_source_row}",
-                                      f"TotalSourceRows={row_count}",
-                                      f"ExpectedTotal={row_count * rows_per_source_row}"],
-                    check=True, env=environment,
+                run_sql_script(
+                    sqlcmd_command, verify_script,
+                    {"TableName": f"yfcc_{size}_{table}", "IdColumn": "query_id" if table == "groundtruth" else "id",
+                     "FirstId": str(chunk_start), "EndId": str(chunk_end),
+                     "ExpectedRows": str(count * rows_per_source_row), "TotalSourceRows": str(row_count),
+                     "ExpectedTotal": str(row_count * rows_per_source_row)},
+                    environment, managed_identity,
                 )
                 native_path.unlink()
                 errors.unlink()
@@ -243,6 +264,8 @@ if __name__ == "__main__":
     authentication.add_argument("--username", help="SQL login; each tool prompts for its password.")
     authentication.add_argument("--trusted-connection", action="store_true",
                                 help="Use the current Windows identity without password prompts.")
+    authentication.add_argument("--managed-identity", action="store_true",
+                                help="Use this Linux Azure VM's system-assigned managed identity.")
     parser.add_argument("--wsl", metavar="DISTRO", help="Run BCP and sqlcmd in WSL from Windows.")
     parser.add_argument("--bcp", help="BCP executable path in the selected environment.")
     parser.add_argument("--sqlcmd", help="sqlcmd executable path in the selected environment.")

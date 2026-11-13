@@ -8,6 +8,7 @@ import sys
 import uuid
 import warnings
 
+from auth import managed_identity_attributes
 from download import SIZES
 
 
@@ -145,12 +146,12 @@ def recover_result(directory):
 
 def build_index(size, server, database, output_dir, maxdop, expected_engine_version=None,
                 username=None, trusted_connection=False, trust_server_certificate=False,
-                index_name="yfcc_vector_index", repetition=1, replace_existing=False):
+                index_name="yfcc_vector_index", repetition=1, replace_existing=False, managed_identity=False):
     if (size not in SIZES or not isinstance(maxdop, int) or maxdop < 0
             or not isinstance(repetition, int) or repetition < 1):
         raise ValueError("Choose a supported size, nonnegative MAXDOP, and positive repetition.")
-    if bool(username) == bool(trusted_connection):
-        raise ValueError("Choose a SQL username or a trusted connection, not both.")
+    if sum(map(bool, (username, trusted_connection, managed_identity))) != 1:
+        raise ValueError("Choose exactly one SQL username, trusted connection, or managed identity.")
     index = quote_identifier(index_name)
     table = f"[dbo].{quote_identifier(f'yfcc_{size}_documents')}"
     if expected_engine_version is not None and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", expected_engine_version):
@@ -173,6 +174,8 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         "timer": "SYSUTCDATETIME / DATEDIFF_BIG(nanosecond), not monotonic",
         "cache_state": "uncontrolled; pre-build population validation may warm pages",
         "server": server, "database": database,
+        "credential_mode": "managed identity" if managed_identity else
+                           ("windows" if trusted_connection else "hidden SQL password prompt"),
     }
     save_result(directory / "request.json", result)
     print(create_sql, flush=True)
@@ -180,6 +183,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
     connection = None
     password = None
     attributes = {}
+    connection_options = {}
     connection_string = None
     phase = "connect"
     try:
@@ -191,13 +195,16 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
                       "ConnectRetryCount": "0"}
         if trusted_connection:
             attributes["Trusted_Connection"] = "yes"
-        else:
+        elif not managed_identity:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 password = getpass.getpass("SQL password: ")
             attributes.update(UID=username, PWD=password)
         connection_string = ";".join(name + "={" + value.replace("}", "}}") + "}" for name, value in attributes.items())
-        connection = pyodbc.connect(connection_string, autocommit=True, timeout=15)
+        if managed_identity:
+            connection_options["attrs_before"] = managed_identity_attributes()
+        connection = pyodbc.connect(connection_string, autocommit=True, timeout=15, **connection_options)
+        connection_options.clear()
         connection_string = None
         attributes.clear()
         execute_and_consume(connection, "SET NOCOUNT ON; SET XACT_ABORT ON; SET IMPLICIT_TRANSACTIONS OFF; SET LOCK_TIMEOUT 10000;")
@@ -284,6 +291,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         original_error = sys.exc_info()[1]
         password = connection_string = None
         attributes.clear()
+        connection_options.clear()
         try:
             if connection is not None:
                 connection.close()
@@ -306,6 +314,8 @@ def main(argv=None):
     authentication = parser.add_mutually_exclusive_group()
     authentication.add_argument("--username")
     authentication.add_argument("--trusted-connection", action="store_true")
+    authentication.add_argument("--managed-identity", action="store_true",
+                                help="Use this Azure VM's system-assigned managed identity.")
     parser.add_argument("--trust-server-certificate", action="store_true")
     parser.add_argument("--replace-existing", action="store_true", help="Allow prompting to replace only the named vector index.")
     parser.add_argument("--index-name", default="yfcc_vector_index")

@@ -79,7 +79,53 @@ SQL authentication uses `--username` instead of `--trusted-connection` and hidde
 password prompts. Passwords are not cached. The default 10M load requires about
 205 prompts, so the tested local workflow uses Windows authentication. Windows
 trusted authentication is not supported by Azure SQL Database, and this sample
-does not implement Entra authentication.
+supports Entra authentication through a VM's system-assigned managed identity as
+described below.
+
+### Azure SQL Hyperscale With Managed Identity
+
+Run directly on a Linux Azure VM with a system-assigned managed identity and
+network access to the intended database. An authorized administrator must first
+provision that identity as a database user with the required table, schema, bulk
+load, and index permissions. Search requires `ALTER ANY DATABASE EVENT SESSION`
+and `VIEW DATABASE STATE`. Azure resource-management permissions alone do not
+grant SQL database access. The scripts do not create users or grant permissions.
+
+Install the packages in [requirements.txt](requirements.txt), **BCP 18.7.1.1 or
+newer advertising `-z[0|1]`**, and **ODBC sqlcmd 18 or newer** (not Go sqlcmd).
+The older Linux BCP 18.6.2.1 advertises only `-z` and rejects `-z0`, despite
+passing the version floor used by the local Windows workflow. Loading with managed
+identity is supported directly on Linux, not through the Windows WSL wrapper.
+Linux ODBC sqlcmd does not implement `-v`; this mode supplies script variables
+through each sqlcmd process's environment without changing the parent environment.
+Allow approximately 51.79 GB for the 10M dataset, bounded chunk staging space,
+and sufficient free-space reserve. Keep the database's storage requirements
+separate from the VM's download/staging storage.
+
+From this sample directory, replace the server, database, paths, and observed
+engine version:
+
+```bash
+python benchmark.py download --size 10M --data-dir /path/to/benchmark-data
+python benchmark.py load --size 10M --data-dir /path/to/benchmark-data --server YOUR_SERVER.database.windows.net --database YOUR_DATABASE --managed-identity --bcp /opt/mssql-tools18/bin/bcp --sqlcmd /opt/mssql-tools18/bin/sqlcmd
+python benchmark.py build --size 10M --server YOUR_SERVER.database.windows.net --database YOUR_DATABASE --managed-identity --maxdop 16 --output-dir /path/to/results/build-10M
+python benchmark.py search --size 10M --data-dir /path/to/benchmark-data --server YOUR_SERVER.database.windows.net --database YOUR_DATABASE --managed-identity --expected-engine-version OBSERVED_VERSION --query-count 1000 --repetitions 10 --output-dir /path/to/results/search-10M
+```
+
+`--managed-identity` is mutually exclusive with SQL-login and Windows
+authentication. It uses `ManagedIdentityCredential` explicitly, rather than a
+credential chain that could select a different local identity. An Azure CLI
+login is not required. The runner requests a SQL token for each tool invocation
+or ODBC connection, including long loads. BCP and ODBC sqlcmd receive `-G -P`
+with a private UTF-16LE token file, which is deleted when the invocation finishes
+or fails. Tokens are never command-line values or exported result fields.
+ODBC connections use the packed access-token attribute without username,
+password, or integrated-authentication attributes.
+
+These are run instructions, not published Hyperscale performance results.
+Retain the actual database SKU/vCores, hardware family, region, storage/backup
+configuration, HA/read replicas and zone redundancy with each run. Publish
+measured build and search artifacts only after their validation succeeds.
 
 ## Dataset And Loading
 

@@ -341,7 +341,7 @@ class RunnerTests(unittest.TestCase):
                                     data_dir=root, k=10, query_count=2, repetitions=10, maxdop=1,
                                     index_name="yfcc_vector_index", dimension=1280, metric="euclidean",
                                     query_mode="ann", username=None, trusted_connection=True,
-                                    trust_server_certificate=True)
+                                    trust_server_certificate=True, managed_identity=False)
 
     def test_same_connection_one_warmup_then_ten_passes(self):
         connection = MagicMock()
@@ -464,6 +464,7 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(connect.call_args.kwargs["autocommit"])
         self.assertIn("Trusted_Connection={yes}", connect.call_args.args[0])
         self.assertIn("ConnectRetryCount={0}", connect.call_args.args[0])
+
         self.assertNotIn("PWD=", connect.call_args.args[0])
         prompt.assert_not_called()
 
@@ -479,6 +480,39 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("test-secret", str(caught.exception))
         self.assertIn("28000", str(caught.exception))
         prompt.assert_called_once()
+
+    def test_managed_identity_connection_uses_token_without_password_prompt(self):
+        import pyodbc
+        self.args.trusted_connection = False
+        self.args.managed_identity = True
+        attributes = {1256: b"packed-fixture-token"}
+        with patch.object(pyodbc, "drivers", return_value=["ODBC Driver 18 for SQL Server"]), \
+                patch.object(pyodbc, "connect") as connect, \
+                patch.object(search, "managed_identity_attributes", return_value=attributes) as token, \
+                patch.object(search.getpass, "getpass") as prompt:
+            search.connect(self.args)
+        token.assert_called_once()
+        prompt.assert_not_called()
+        self.assertEqual(connect.call_args.kwargs["attrs_before"], attributes)
+        for name in ("UID=", "PWD=", "Trusted_Connection=", "Authentication="):
+            self.assertNotIn(name, connect.call_args.args[0])
+
+    def test_managed_identity_settings_record_mode_without_token(self):
+        self.args.trusted_connection = False
+        self.args.managed_identity = True
+        state = dict(status="succeeded", summary={})
+        with patch.object(search, "connect", return_value=MagicMock()), \
+                patch.object(search, "preflight", return_value=({}, [])), \
+                patch.object(search, "run_repetition", return_value=state), redirect_stdout(io.StringIO()):
+            search.run_search(self.args)
+        settings = json.loads((self.args.output_dir / "settings.json").read_text())
+        self.assertEqual(settings["credential_mode"], "managed identity")
+        self.assertNotIn("attrs_before", settings)
+
+    def test_managed_identity_rejects_conflicting_authentication(self):
+        self.args.managed_identity = True
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            search.connect(self.args)
 
     def test_dispatcher_forwards_search(self):
         with patch.object(benchmark.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)) as run:
