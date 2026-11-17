@@ -18,12 +18,76 @@ The results presented here should not be interpreted as a performance guarantee,
 Customers should evaluate performance using their own data, workloads, configurations, and production requirements before making deployment or capacity-planning decisions.
 MICROSOFT MAKES NO WARRANTIES, EXPRESS OR IMPLIED, WITH RESPECT TO THE INFORMATION, SCRIPTS, OR RESULTS PROVIDED HERE.
 
+## Verified Azure SQL Hyperscale 10M Results
+
+A completed run on **2026-11-17** used the publisher's YFCC Images 10M corpus:
+10,000,000 float32 vectors of dimension 1,280, Euclidean distance, 100,000
+available query vectors, and matching publisher ground truth.
+
+| Configuration | Observed value |
+| --- | --- |
+| Service objective | `HS_Gen5_32` |
+| vCores / hardware generation | 32 / Gen5 |
+| Region | West US 2 (`westus2`) |
+| Storage | Hyperscale managed data/log storage; backup storage redundancy `Local` |
+| Replicas / read scale | 1 HA replica; read scale enabled; this run used the primary read-write endpoint |
+| Zone redundancy | Disabled |
+| Engine | `12.0.2000.8`, build stamp `Oct 9 2026 20:51:24` |
+| Compatibility level | 170 |
+| Build / search MAXDOP requested | 32 / 1 |
+| Database-scoped MAXDOP / PREVIEW_FEATURES | 8 / 1, unchanged |
+| Authentication | VM system-assigned managed identity |
+
+| Measured result | Value |
+| --- | ---: |
+| Server-side index-build duration | **4,789.708148 seconds** (79 minutes 49.708 seconds) |
+| Search p50 | **7.183 ms** |
+| Search p95 | **10.37805 ms** |
+| Mean recall@10 | **0.9661 (96.61%)** |
+| Measured search samples | **10,000** |
+
+Search used k=10, one discarded warm-up, and ten repetitions of the same
+1,000-query subset. A preceding ten-query smoke run is excluded. Percentiles
+are pooled over individual measured statement durations, not averaged from
+repetition percentiles. Timing and recall use separate paired executions.
+These are server-side search timings, not application latency or throughput.
+All measured samples returned k results and reported zero physical and
+page-server reads. Cache state was uncontrolled; other workloads were not
+independently isolated throughout the run.
+
+The executed source commit was `3239d69ffee6e365ef1cb4a521ecca7ffcd5df7c`.
+The top-level timed CREATE completed and the enabled DiskANN index and unchanged
+10M population were verified. Earlier dynamic-SQL attempts returned error 2571;
+this successful execution does not establish the internal cause of that error.
+No permissions, trace flags, database settings, or resource sizes were changed.
+
+Generated, sanitized result files:
+
+- [Summary JSON](results/hyperscale-10m-20261117/summary.json) /
+  [summary CSV](results/hyperscale-10m-20261117/summary.csv)
+- [Build JSON](results/hyperscale-10m-20261117/build.json) /
+  [build CSV](results/hyperscale-10m-20261117/build.csv)
+- [Search JSON](results/hyperscale-10m-20261117/search.json) /
+  [per-repetition CSV](results/hyperscale-10m-20261117/repetitions.csv)
+- [Configuration](results/hyperscale-10m-20261117/configuration.json),
+  [dataset manifest](results/hyperscale-10m-20261117/dataset-manifest.json), and
+  [validation record](results/hyperscale-10m-20261117/validation.json)
+
+The compact exports omit endpoint and identity fields. Full per-query CSV/JSON,
+raw rows, and XEvents remain with the original VM run; they are not included in
+these summary files. All 10,000 rows were reconstructed from retained XEvents
+and checked against their JSON and CSV exports on the VM before pooled results
+were produced. Configuration snapshots were unchanged. ARM `maxSizeBytes=-1`
+is not a capacity measurement; SQL file metadata in the configuration file is
+not the benchmark's storage footprint or billed storage.
+
 ## Prerequisites
 
 The commands below use Windows, PowerShell, and Windows authentication on a local
-SQL Server. Build `18.0.251.0` was tested. Azure SQL authentication and
-database-scoped XEvents require separate live validation; the local run does not
-establish Azure SQL compatibility or performance.
+SQL Server. Build `18.0.251.0` was tested locally. The separate Hyperscale run
+above validated managed-identity authentication and database-scoped XEvents on
+Azure SQL build `12.0.2000.8`; use the Linux managed-identity instructions for
+that workflow. Local SQL Server results do not establish Azure SQL performance.
 
 - Install Python 3.11 or newer and the packages in [requirements.txt](requirements.txt).
 - Install [Microsoft ODBC Driver 18](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server).
@@ -230,7 +294,8 @@ Each validated measured pass writes `queries.csv` with run/repetition/query IDs,
 returned and matched counts, GT count, latency in microseconds and milliseconds,
 recall, read counters, and hot status. Recall is a 0-1 fraction; unavailable
 counters are blank, not zero. Warm-up is excluded from measured CSVs. Generated
-CSVs and datasets remain ignored by Git.
+CSVs and datasets remain ignored by Git except for the explicitly included,
+sanitized Hyperscale summary/build/repetition CSVs linked above.
 
 Existing outputs are never overwritten. Loading does not drop or truncate tables.
 An existing empty staging directory is allowed, but setup still refuses existing
@@ -257,8 +322,10 @@ A local SQL Server `18.0.251.0` run completed 10M load, build, and search on
 2026-09-24 using publisher GT, build MAXDOP=16, and search MAXDOP=1. It checked
 10,000 query records and uniquely attributed timing events. This is execution
 evidence, not an independent exact-GT audit, full-corpus readback, or an Azure SQL
-performance guarantee. No portable performance results are published here. The
-run used a separate parallel-download helper, not the sample's sequential downloader.
+performance guarantee. No local SQL Server performance numbers are included.
+That run used a separate parallel-download helper, not the sample's sequential
+downloader. The separately measured Hyperscale results above are from the
+2026-11-17 Azure SQL run, not the local validation.
 
 A separate 100,000-query collection experiment on the same build completed all
 result rows, but the ring buffer retained only 3,795 events and serialized 1,909

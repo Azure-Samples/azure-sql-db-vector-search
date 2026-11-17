@@ -1,0 +1,28 @@
+{
+  "original_artifacts_verified": 34,
+  "original_build_csv_matches_json": true,
+  "artifact_transport": "UTF-8 text with normalized line endings; artifact-manifest hashes cover the transferred text",
+  "runtime_source_files_matched_to_commit": 11,
+  "configuration_unchanged": true,
+  "population_before_and_after_build": {
+    "row_count": 10000000,
+    "nonnull_row_count": 10000000,
+    "first_id": 0,
+    "last_id": 9999999
+  },
+  "measured_samples": 10000,
+  "all_measured_repetitions_succeeded": true,
+  "all_exported_xevent_loss_counters_zero": true,
+  "raw_rows_csv_json_xevents_revalidated_on_vm": true,
+  "raw_validation_method": "The orchestration re-read all measured XEvents, reconstructed 10000 query rows, compared JSON and every CSV field, then computed pooled percentiles from individual durations",
+  "local_validation_scope": "Original compact artifacts, source hashes, build CSV/JSON, configuration, per-repetition records, sample counts, recall and counters",
+  "private_fields_removed_from_build_export": [
+    "server",
+    "database",
+    "database_name",
+    "server_name",
+    "login_name",
+    "session_id"
+  ],
+  "success_does_not_establish_internal_cause_of_previous_error_2571": true
+}

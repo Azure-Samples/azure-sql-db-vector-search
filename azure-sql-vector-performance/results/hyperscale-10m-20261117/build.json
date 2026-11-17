@@ -1,0 +1,47 @@
+{
+  "run_id": "e7b02e73-67ea-4f13-a015-8aa41d6b3298",
+  "repetition": 1,
+  "started_utc": "2026-11-17T10:46:58.9498938Z",
+  "dataset": "yfcc-images-10M",
+  "expected_row_count": 10000000,
+  "row_count": 10000000,
+  "dimension": 1280,
+  "vector_type": "float32",
+  "metric": "euclidean",
+  "index_name": "yfcc_vector_index",
+  "table": "[dbo].[yfcc_10M_documents]",
+  "build_options": {
+    "TYPE": "DISKANN",
+    "omitted_options": "server defaults"
+  },
+  "maxdop": 32,
+  "engine_version": "12.0.2000.8",
+  "expected_engine_version": "12.0.2000.8",
+  "service_configuration": {
+    "version_string": "Microsoft SQL Azure (RTM) - 12.0.2000.8 \n\tOct  9 2026 20:51:24 \n\tCopyright (C) 2026 Microsoft Corporation\n",
+    "edition": "SQL Azure",
+    "engine_edition": 5,
+    "compatibility_level": 170,
+    "database_maxdop": 8,
+    "preview_features": 1
+  },
+  "build_seconds": 4789.708148,
+  "status": "succeeded",
+  "create_completed": true,
+  "create_sql": "CREATE VECTOR INDEX [yfcc_vector_index] ON [dbo].[yfcc_10M_documents] ([embedding])\nWITH (METRIC = 'euclidean', TYPE = 'DISKANN', MAXDOP = 32);",
+  "timing_label": "server-side CREATE VECTOR INDEX elapsed time",
+  "execution_mode": "top-level CREATE in timed SQL batch",
+  "timing_sql": "DECLARE @started DATETIME2(7), @finished DATETIME2(7);\nDECLARE @create_completed BIT = 0;\nSET LOCK_TIMEOUT -1;\n\nBEGIN TRY\n    SET @started = SYSUTCDATETIME();\n    CREATE VECTOR INDEX [yfcc_vector_index] ON [dbo].[yfcc_10M_documents] ([embedding])\nWITH (METRIC = 'euclidean', TYPE = 'DISKANN', MAXDOP = 32);\n    SET @finished = SYSUTCDATETIME();\n    SET @create_completed = 1;\n\n    SELECT @create_completed AS create_completed,\n           CONVERT(NVARCHAR(27), @started, 126) + N'Z' AS started_utc,\n           CONVERT(FLOAT, DATEDIFF_BIG(NANOSECOND, @started, @finished)) / 1000000000.0 AS build_seconds;\nEND TRY\nBEGIN CATCH\n    SELECT @create_completed AS create_completed,\n           CONVERT(NVARCHAR(27), @started, 126) + N'Z' AS started_utc,\n           CAST(NULL AS FLOAT) AS build_seconds;\n    THROW;\nEND CATCH;",
+  "timer": "SYSUTCDATETIME / DATEDIFF_BIG(nanosecond), not monotonic",
+  "cache_state": "uncontrolled; pre-build population validation may warm pages",
+  "credential_mode": "managed identity",
+  "nonnull_row_count": 10000000,
+  "first_id": 0,
+  "last_id": 9999999,
+  "postbuild_population": {
+    "row_count": 10000000,
+    "nonnull_row_count": 10000000,
+    "first_id": 0,
+    "last_id": 9999999
+  }
+}

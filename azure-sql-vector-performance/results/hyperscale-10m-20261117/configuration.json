@@ -1,0 +1,63 @@
+{
+  "arm": {
+    "backup_storage_redundancy": "Local",
+    "high_availability_replica_count": 1,
+    "max_size_bytes": -1,
+    "read_scale": "Enabled",
+    "region": "westus2",
+    "service_objective": "HS_Gen5_32",
+    "sku": {
+      "capacity": 32,
+      "family": "Gen5",
+      "name": "HS_Gen5_32",
+      "size": null,
+      "tier": "Hyperscale"
+    },
+    "status": "Online",
+    "zone_redundant": false
+  },
+  "sql": {
+    "engine_version": "12.0.2000.8",
+    "version_string": "Microsoft SQL Azure (RTM) - 12.0.2000.8 \n\tOct  9 2026 20:51:24 \n\tCopyright (C) 2026 Microsoft Corporation\n",
+    "engine_edition": 5,
+    "edition": "Hyperscale",
+    "service_objective": "HS_Gen5_32",
+    "database_maxdop": 8,
+    "preview_features": 1
+  },
+  "compatibility_level": 170,
+  "sql_file_metadata": {
+    "before": [
+      {
+        "type_desc": "FILESTREAM",
+        "allocated_bytes": 0
+      },
+      {
+        "type_desc": "LOG",
+        "allocated_bytes": 1097364152320
+      },
+      {
+        "type_desc": "ROWS",
+        "allocated_bytes": 9795683221504
+      }
+    ],
+    "after": [
+      {
+        "type_desc": "FILESTREAM",
+        "allocated_bytes": 0
+      },
+      {
+        "type_desc": "LOG",
+        "allocated_bytes": 1097364152320
+      },
+      {
+        "type_desc": "ROWS",
+        "allocated_bytes": 9795683221504
+      }
+    ],
+    "interpretation": "Logical SQL file metadata, not benchmark footprint or billed storage"
+  },
+  "max_size_note": "ARM max_size_bytes=-1 is recorded as reported; no capacity is inferred",
+  "connection_target": "Primary read-write endpoint, using system-assigned managed identity",
+  "concurrent_workloads": "Not independently isolated or monitored throughout the run"
+}
