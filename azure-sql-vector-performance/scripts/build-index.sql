@@ -1,11 +1,10 @@
-DECLARE @create_sql NVARCHAR(MAX) = ?;
 DECLARE @started DATETIME2(7), @finished DATETIME2(7);
 DECLARE @create_completed BIT = 0;
 SET LOCK_TIMEOUT -1;
 
 BEGIN TRY
     SET @started = SYSUTCDATETIME();
-    EXEC sys.sp_executesql @create_sql;
+    __CREATE_VECTOR_INDEX__
     SET @finished = SYSUTCDATETIME();
     SET @create_completed = 1;
 

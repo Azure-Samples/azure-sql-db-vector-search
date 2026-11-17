@@ -163,6 +163,10 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
     directory.mkdir(parents=True, exist_ok=False)
     create_sql = (f"CREATE VECTOR INDEX {index} ON {table} ([embedding])\n"
                   f"WITH (METRIC = 'euclidean', TYPE = 'DISKANN', MAXDOP = {maxdop});")
+    timing_sql = (ROOT / "scripts/build-index.sql").read_text(encoding="utf-8")
+    if timing_sql.count("__CREATE_VECTOR_INDEX__") != 1:
+        raise ValueError("The SQL timing template must contain exactly one CREATE placeholder.")
+    timing_sql = timing_sql.replace("__CREATE_VECTOR_INDEX__", create_sql)
     result = {
         "run_id": str(uuid.uuid4()), "repetition": repetition, "started_utc": None,
         "dataset": f"yfcc-images-{size}", "expected_row_count": SIZES[size], "row_count": None,
@@ -171,6 +175,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         "maxdop": maxdop, "engine_version": None, "expected_engine_version": expected_engine_version,
         "service_configuration": None, "build_seconds": None, "status": "prepared",
         "create_completed": False, "create_sql": create_sql, "timing_label": TIMING_LABEL,
+        "execution_mode": "top-level CREATE in timed SQL batch", "timing_sql": timing_sql,
         "timer": "SYSUTCDATETIME / DATEDIFF_BIG(nanosecond), not monotonic",
         "cache_state": "uncontrolled; pre-build population validation may warm pages",
         "server": server, "database": database,
@@ -192,7 +197,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         pyodbc.pooling = False
         attributes = {"DRIVER": "ODBC Driver 18 for SQL Server", "SERVER": server, "DATABASE": database,
                       "Encrypt": "yes", "TrustServerCertificate": "yes" if trust_server_certificate else "no",
-                      "ConnectRetryCount": "0"}
+                      "ConnectRetryCount": "0", "APP": "YFCC vector index build benchmark"}
         if trusted_connection:
             attributes["Trusted_Connection"] = "yes"
         elif not managed_identity:
@@ -217,6 +222,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
                    @@VERSION AS version_string, CONVERT(NVARCHAR(128), SERVERPROPERTY('Edition')) AS edition,
                    CONVERT(INT, SERVERPROPERTY('EngineEdition')) AS engine_edition,
                    DB_NAME() AS database_name, @@SERVERNAME AS server_name, ORIGINAL_LOGIN() AS login_name,
+                   @@SPID AS session_id,
                    (SELECT compatibility_level FROM sys.databases WHERE name = DB_NAME()) AS compatibility_level,
                    (SELECT CONVERT(INT, value) FROM sys.database_scoped_configurations WHERE name = 'MAXDOP') AS database_maxdop,
                    (SELECT CONVERT(INT, value) FROM sys.database_scoped_configurations WHERE name = 'PREVIEW_FEATURES') AS preview_features;
@@ -242,10 +248,10 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
             execute_and_consume(connection, f"DROP INDEX {index} ON {table};")
 
         phase = "create"
-        timing_sql = (ROOT / "scripts/build-index.sql").read_text(encoding="utf-8")
+        save_result(directory / "validated-target.json", result)
         timing_results = []
         try:
-            execute_and_consume(connection, timing_sql, (create_sql,), results=timing_results)
+            execute_and_consume(connection, timing_sql, results=timing_results)
         finally:
             for rows in timing_results:
                 if len(rows) == 1 and "create_completed" in rows[0]:

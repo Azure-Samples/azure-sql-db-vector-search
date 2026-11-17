@@ -185,6 +185,15 @@ and waits but excludes connection setup, validation, approved DROP operations,
 postchecks, and export. It is neither CPU time nor a Python client timer. The
 clock is not monotonic, so clock adjustments can affect the result.
 
+The runner submits CREATE directly within the timed SQL batch, not through
+`sp_executesql`. Only the already-validated dataset, index identifier, and integer
+MAXDOP are rendered into the single CREATE placeholder. Results retain the exact
+timed batch and its execution mode. Compilation boundaries can differ from the
+earlier dynamic-SQL mode; do not combine measurements from different modes.
+A `validated-target.json` checkpoint records the SQL session ID before CREATE
+for monitoring. This execution change alone does not establish a fix for any
+Azure SQL permission error; successful live results must still be verified.
+
 ### Search Latency And Recall
 
 Defaults are k=10, 1,000 queries, one discarded warm-up, ten measured repetitions,

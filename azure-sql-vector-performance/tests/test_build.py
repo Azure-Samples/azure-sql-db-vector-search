@@ -88,7 +88,7 @@ class BuildTests(unittest.TestCase):
                 self.assertTrue((self.directory / "create-result.json").exists())
         elif sql.startswith("DROP INDEX"):
             label = "drop"
-        elif sql.startswith("DECLARE @create_sql"):
+        elif sql.startswith("DECLARE @started"):
             self.create_count += 1
             label, rows = "create", [self.timing] if self.timing is not None else []
             if self.create_error:
@@ -121,9 +121,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(result["maxdop"], 1)
         self.assertIn("MAXDOP = 1", result["create_sql"])
         self.assertEqual(json.loads((self.directory / "result.json").read_text())["run_id"], result["run_id"])
-        timed_sql, parameters = next(call for call in self.calls if call[0].startswith("DECLARE @create_sql"))
-        self.assertEqual(parameters, (result["create_sql"],))
-        self.assertEqual(timed_sql.count("?"), 1)
+        timed_sql, parameters = next(call for call in self.calls if call[0].startswith("DECLARE @started"))
+        self.assertEqual(parameters, ())
+        self.assertIn(result["create_sql"], timed_sql)
+        self.assertEqual(timed_sql.count("?"), 0)
         self.connection.close.assert_called_once()
         for cursor in self.cursors:
             cursor.nextset.assert_called_once()
@@ -134,6 +135,34 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             build.build_index(**self.args)
         self.driver.connect.assert_not_called()
+
+    def test_create_is_top_level_and_has_no_bound_ddl_parameter(self):
+        result = build.build_index(**self.args)
+        timed_sql, parameters = next(call for call in self.calls if "SET @started = SYSUTCDATETIME();" in call[0])
+        self.assertEqual(parameters, ())
+        self.assertIn(result["create_sql"], timed_sql)
+        self.assertEqual(timed_sql.count("CREATE VECTOR INDEX"), 1)
+        self.assertNotIn("sp_executesql", timed_sql)
+        self.assertNotIn("?", timed_sql)
+        self.assertNotIn("__CREATE_VECTOR_INDEX__", timed_sql)
+        self.assertEqual(result["execution_mode"], "top-level CREATE in timed SQL batch")
+        self.assertEqual(result["timing_sql"], timed_sql)
+
+    def test_invalid_timing_template_stops_before_connecting(self):
+        for number, template in enumerate(("SELECT 1;", "__CREATE_VECTOR_INDEX__ __CREATE_VECTOR_INDEX__")):
+            with self.subTest(template=template), patch.object(Path, "read_text", return_value=template):
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    build.build_index(**{**self.args, "output_dir": self.directory / str(number)})
+        self.driver.connect.assert_not_called()
+
+    def test_monitoring_checkpoint_records_the_exact_validated_target(self):
+        self.metadata["session_id"] = 61
+        result = build.build_index(**self.args)
+        checkpoint = json.loads((self.directory / "validated-target.json").read_text())
+        self.assertEqual(checkpoint["run_id"], result["run_id"])
+        self.assertEqual(checkpoint["service_configuration"]["session_id"], 61)
+        self.assertFalse(checkpoint["create_completed"])
+        self.assertIn("APP={YFCC vector index build benchmark}", self.driver.connect.call_args.args[0])
 
     def test_success_exports_one_csv_row_with_metadata_and_exact_sql(self):
         self.metadata["version_string"] = 'Build, "DEBUG"\r\nSecond line'
@@ -340,13 +369,15 @@ class BuildTests(unittest.TestCase):
         start = script.index("SET @started = SYSUTCDATETIME();")
         finish = script.index("SET @finished = SYSUTCDATETIME();")
         self.assertEqual(script[start:finish].splitlines(), [
-            "SET @started = SYSUTCDATETIME();", "    EXEC sys.sp_executesql @create_sql;", "    "])
+            "SET @started = SYSUTCDATETIME();", "    __CREATE_VECTOR_INDEX__", "    "])
         self.assertIn("DATEDIFF_BIG(NANOSECOND, @started, @finished)", script)
         self.assertNotIn("DROP", script)
         self.assertNotIn("COUNT_BIG", script)
         for forbidden in ("$(", "JSON_MODIFY", "VECTOR_BUILD_RESULT", "Phase"):
             self.assertNotIn(forbidden, script)
-        self.assertIn("DECLARE @create_sql NVARCHAR(MAX) = ?;", script)
+        self.assertEqual(script.count("__CREATE_VECTOR_INDEX__"), 1)
+        self.assertNotIn("sp_executesql", script)
+        self.assertNotIn("?", script)
         self.assertLess(len(script.splitlines()), 25)
 
     def test_schema_queries_avoid_vector_type_name_and_database_id_heuristics(self):
