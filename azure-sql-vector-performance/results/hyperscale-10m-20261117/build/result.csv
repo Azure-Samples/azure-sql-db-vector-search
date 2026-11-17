@@ -1,0 +1,23 @@
+run_id,repetition,started_utc,dataset,expected_row_count,row_count,dimension,vector_type,metric,index_name,table,build_options,maxdop,engine_version,expected_engine_version,service_configuration,build_seconds,status,create_completed,create_sql,timing_label,execution_mode,timing_sql,timer,cache_state,server,database,credential_mode,nonnull_row_count,first_id,last_id,postbuild_population
+e7b02e73-67ea-4f13-a015-8aa41d6b3298,1,2026-11-17T10:46:58.9498938Z,yfcc-images-10M,10000000,10000000,1280,float32,euclidean,yfcc_vector_index,[dbo].[yfcc_10M_documents],"{""TYPE"": ""DISKANN"", ""omitted_options"": ""server defaults""}",32,12.0.2000.8,12.0.2000.8,"{""version_string"": ""Microsoft SQL Azure (RTM) - 12.0.2000.8 \n\tOct  9 2026 20:51:24 \n\tCopyright (C) 2026 Microsoft Corporation\n"", ""edition"": ""SQL Azure"", ""engine_edition"": 5, ""database_name"": ""vbench"", ""server_name"": ""sql-vecbenchak-hs"", ""login_name"": ""8646a7a5-d782-4f7b-808f-bc87b2067134@72f988bf-86f1-41af-91ab-2d7cd011db47"", ""session_id"": 196, ""compatibility_level"": 170, ""database_maxdop"": 8, ""preview_features"": 1}",4789.708148,succeeded,True,"CREATE VECTOR INDEX [yfcc_vector_index] ON [dbo].[yfcc_10M_documents] ([embedding])
+WITH (METRIC = 'euclidean', TYPE = 'DISKANN', MAXDOP = 32);",server-side CREATE VECTOR INDEX elapsed time,top-level CREATE in timed SQL batch,"DECLARE @started DATETIME2(7), @finished DATETIME2(7);
+DECLARE @create_completed BIT = 0;
+SET LOCK_TIMEOUT -1;
+
+BEGIN TRY
+    SET @started = SYSUTCDATETIME();
+    CREATE VECTOR INDEX [yfcc_vector_index] ON [dbo].[yfcc_10M_documents] ([embedding])
+WITH (METRIC = 'euclidean', TYPE = 'DISKANN', MAXDOP = 32);
+    SET @finished = SYSUTCDATETIME();
+    SET @create_completed = 1;
+
+    SELECT @create_completed AS create_completed,
+           CONVERT(NVARCHAR(27), @started, 126) + N'Z' AS started_utc,
+           CONVERT(FLOAT, DATEDIFF_BIG(NANOSECOND, @started, @finished)) / 1000000000.0 AS build_seconds;
+END TRY
+BEGIN CATCH
+    SELECT @create_completed AS create_completed,
+           CONVERT(NVARCHAR(27), @started, 126) + N'Z' AS started_utc,
+           CAST(NULL AS FLOAT) AS build_seconds;
+    THROW;
+END CATCH;","SYSUTCDATETIME / DATEDIFF_BIG(nanosecond), not monotonic",uncontrolled; pre-build population validation may warm pages,sql-vecbenchak-hs.database.windows.net,vbench,managed identity,10000000,0,9999999,"{""row_count"": 10000000, ""nonnull_row_count"": 10000000, ""first_id"": 0, ""last_id"": 9999999}"

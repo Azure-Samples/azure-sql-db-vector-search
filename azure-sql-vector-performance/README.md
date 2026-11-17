@@ -41,15 +41,30 @@ available query vectors, and matching publisher ground truth.
 | Measured result | Value |
 | --- | ---: |
 | Server-side index-build duration | **4,789.708148 seconds** (79 minutes 49.708 seconds) |
-| Search p50 | **7.183 ms** |
-| Search p95 | **10.37805 ms** |
-| Mean recall@10 | **0.9661 (96.61%)** |
 | Measured search samples | **10,000** |
 
+Search statistics below are the per-repetition values emitted by the benchmark,
+not a post-processed pooled summary. Every repetition reported mean recall@10
+`0.9661000000000001` (approximately 96.61%). The original floating-point values,
+records, and file formatting are preserved in the linked outputs.
+
+| Repetition result JSON | Search p50 (ms) | Search p95 (ms) | Original query CSV |
+| --- | ---: | ---: | --- |
+| [1](results/hyperscale-10m-20261117/search/repetition-01/result.json) | 7.2285 | 10.46225 | [CSV](results/hyperscale-10m-20261117/search/repetition-01/queries.csv) |
+| [2](results/hyperscale-10m-20261117/search/repetition-02/result.json) | 7.15 | 10.26965 | [CSV](results/hyperscale-10m-20261117/search/repetition-02/queries.csv) |
+| [3](results/hyperscale-10m-20261117/search/repetition-03/result.json) | 7.131 | 10.31415 | [CSV](results/hyperscale-10m-20261117/search/repetition-03/queries.csv) |
+| [4](results/hyperscale-10m-20261117/search/repetition-04/result.json) | 7.1275 | 10.41345 | [CSV](results/hyperscale-10m-20261117/search/repetition-04/queries.csv) |
+| [5](results/hyperscale-10m-20261117/search/repetition-05/result.json) | 7.1935 | 10.36635 | [CSV](results/hyperscale-10m-20261117/search/repetition-05/queries.csv) |
+| [6](results/hyperscale-10m-20261117/search/repetition-06/result.json) | 7.2145 | 10.5018 | [CSV](results/hyperscale-10m-20261117/search/repetition-06/queries.csv) |
+| [7](results/hyperscale-10m-20261117/search/repetition-07/result.json) | 7.135 | 10.2267 | [CSV](results/hyperscale-10m-20261117/search/repetition-07/queries.csv) |
+| [8](results/hyperscale-10m-20261117/search/repetition-08/result.json) | 7.3075 | 10.57 | [CSV](results/hyperscale-10m-20261117/search/repetition-08/queries.csv) |
+| [9](results/hyperscale-10m-20261117/search/repetition-09/result.json) | 7.181 | 10.248399999999998 | [CSV](results/hyperscale-10m-20261117/search/repetition-09/queries.csv) |
+| [10](results/hyperscale-10m-20261117/search/repetition-10/result.json) | 7.2 | 10.3642 | [CSV](results/hyperscale-10m-20261117/search/repetition-10/queries.csv) |
+
 Search used k=10, one discarded warm-up, and ten repetitions of the same
-1,000-query subset. A preceding ten-query smoke run is excluded. Percentiles
-are pooled over individual measured statement durations, not averaged from
-repetition percentiles. Timing and recall use separate paired executions.
+1,000-query subset. A preceding ten-query smoke run is excluded. The runner
+calculates each repetition's percentiles from its 1,000 individual measured
+statement durations. Timing and recall use separate paired executions.
 These are server-side search timings, not application latency or throughput.
 All measured samples returned k results and reported zero physical and
 page-server reads. Cache state was uncontrolled; other workloads were not
@@ -61,25 +76,36 @@ The top-level timed CREATE completed and the enabled DiskANN index and unchanged
 this successful execution does not establish the internal cause of that error.
 No permissions, trace flags, database settings, or resource sizes were changed.
 
-Generated, sanitized result files:
+Original framework-generated result files, copied byte-for-byte from the VM:
 
-- [Summary JSON](results/hyperscale-10m-20261117/summary.json) /
-  [summary CSV](results/hyperscale-10m-20261117/summary.csv)
-- [Build JSON](results/hyperscale-10m-20261117/build.json) /
-  [build CSV](results/hyperscale-10m-20261117/build.csv)
-- [Search JSON](results/hyperscale-10m-20261117/search.json) /
-  [per-repetition CSV](results/hyperscale-10m-20261117/repetitions.csv)
-- [Configuration](results/hyperscale-10m-20261117/configuration.json),
-  [dataset manifest](results/hyperscale-10m-20261117/dataset-manifest.json), and
-  [validation record](results/hyperscale-10m-20261117/validation.json)
+- [Build JSON](results/hyperscale-10m-20261117/build/result.json) /
+  [build CSV](results/hyperscale-10m-20261117/build/result.csv)
+- [Search run result](results/hyperscale-10m-20261117/search/result.json),
+  [settings](results/hyperscale-10m-20261117/search/settings.json),
+  [target](results/hyperscale-10m-20261117/search/target.json),
+  [population checks](results/hyperscale-10m-20261117/search/population.json), and
+  [dataset manifest](results/hyperscale-10m-20261117/search/manifest.json)
+- Each `search/repetition-NN` folder contains the original `result.json`,
+  `queries.csv`, `queries.json`, and `event-counters.json`. Together these
+  preserve all 10,000 measured per-query records.
 
-The compact exports omit endpoint and identity fields. Full per-query CSV/JSON,
-raw rows, and XEvents remain with the original VM run; they are not included in
-these summary files. All 10,000 rows were reconstructed from retained XEvents
-and checked against their JSON and CSV exports on the VM before pooled results
-were produced. Configuration snapshots were unchanged. ARM `maxSizeBytes=-1`
-is not a capacity measurement; SQL file metadata in the configuration file is
-not the benchmark's storage footprint or billed storage.
+The 47 original files retain all fields, including endpoint/identity metadata,
+precision, and line endings. They are not regenerated, redacted, flattened, or
+aggregated exports. The previous derived `summary.csv`, `summary.json`,
+`repetitions.csv`, and sanitized build/search exports have been removed.
+The [SHA-256/size manifest](results/hyperscale-10m-20261117/SHA256SUMS.json) was
+created on the VM solely to verify the transfer; it is not benchmark output.
+Git attributes disable line-ending normalization for these files and override
+the CSV LFS rule only within this result folder.
+
+The [configuration snapshot](results/hyperscale-10m-20261117/configuration.json)
+is supplemental configuration documentation assembled from ARM/SQL observations,
+not a benchmark-generated performance result. Its before/after observations were
+unchanged. ARM `maxSizeBytes=-1` is not a capacity measurement; SQL file metadata
+is not the benchmark's storage footprint or billed storage.
+Raw SQL result sets and XEvent XML remain with the original VM run and are not
+included in this folder. The original measured query CSV/JSON files were checked
+against retained XEvent-derived rows on the VM before this copy.
 
 ## Prerequisites
 
@@ -294,8 +320,8 @@ Each validated measured pass writes `queries.csv` with run/repetition/query IDs,
 returned and matched counts, GT count, latency in microseconds and milliseconds,
 recall, read counters, and hot status. Recall is a 0-1 fraction; unavailable
 counters are blank, not zero. Warm-up is excluded from measured CSVs. Generated
-CSVs and datasets remain ignored by Git except for the explicitly included,
-sanitized Hyperscale summary/build/repetition CSVs linked above.
+CSVs and datasets remain ignored by Git except for the explicitly included
+original Hyperscale build and per-query CSVs linked above.
 
 Existing outputs are never overwritten. Loading does not drop or truncate tables.
 An existing empty staging directory is allowed, but setup still refuses existing
