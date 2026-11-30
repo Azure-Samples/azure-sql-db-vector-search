@@ -4,11 +4,43 @@ import struct
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import auth
+
+
+class InitialLoginTests(unittest.TestCase):
+    def test_transient_login_failure_retries_before_returning_a_session(self):
+        import pyodbc
+        token = Mock(side_effect=[{1256: b"first"}, {1256: b"second"}])
+        connection = object()
+        with patch.object(pyodbc, "connect", side_effect=[pyodbc.Error("HYT00", "timeout"), connection]) as connect, \
+                patch.object(auth.time, "sleep") as pause:
+            self.assertIs(auth.connect_odbc("dsn", 30, 2, token_attributes=token), connection)
+        self.assertEqual([call.kwargs["attrs_before"][1256] for call in connect.call_args_list], [b"first", b"second"])
+        self.assertTrue(all(call.kwargs["timeout"] == 30 for call in connect.call_args_list))
+        pause.assert_called_once_with(1)
+
+    def test_budget_is_bounded_and_authentication_failures_are_not_retried(self):
+        import pyodbc
+        for state, retries, attempts in (("08001", 0, 1), ("08S01", 2, 3), ("28000", 2, 1), ("IM002", 2, 1)):
+            original = pyodbc.Error(state, "fixture")
+            with self.subTest(state=state), patch.object(pyodbc, "connect", side_effect=original) as connect, \
+                    patch.object(auth.time, "sleep") as pause, self.assertRaises(pyodbc.Error) as caught:
+                auth.connect_odbc("dsn", 15, retries)
+            self.assertIs(caught.exception, original)
+            self.assertEqual(connect.call_count, attempts)
+            self.assertEqual(pause.call_count, attempts - 1)
+
+    def test_invalid_budget_or_timeout_does_not_connect(self):
+        import pyodbc
+        with patch.object(pyodbc, "connect") as connect:
+            for timeout, retries in ((0, 1), (65536, 0), (12, -1), (30, 6)):
+                with self.subTest(timeout=timeout, retries=retries), self.assertRaises(ValueError):
+                    auth.connect_odbc("dsn", timeout, retries)
+        connect.assert_not_called()
 
 
 class ManagedIdentityTests(unittest.TestCase):

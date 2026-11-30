@@ -9,7 +9,7 @@ import uuid
 import warnings
 import xml.etree.ElementTree as ET
 
-from auth import managed_identity_attributes
+from auth import add_login_options, connect_odbc, managed_identity_attributes, validate_login_options
 from download import DEFAULT_DATA_DIR, SIZES
 
 
@@ -142,7 +142,8 @@ def attach_durations(rows, durations, run_id, repetition, k, hyperscale):
     for row in rows:
         measured = durations[row["query_id"]]
         physical, remote = measured["physical_reads"], measured["page_server_reads"]
-        hot = None if physical is None or (hyperscale and remote is None) else physical == 0 and (not hyperscale or remote == 0)
+        counters = (physical, remote) if hyperscale else (physical,)
+        hot = False if any(counters) else (None if None in counters else True)
         result.append({**row, **measured, "run_id": str(run_id), "repetition": repetition,
                        "recall": row["matched"] / row["ground_truth_count"], "hot": hot})
     return result
@@ -307,20 +308,33 @@ def connect(args):
             warnings.simplefilter("error", getpass.GetPassWarning)
             attributes["PWD"] = getpass.getpass("SQL password (not cached): ")
     connection_string = ";".join(key + "={" + value.replace("}", "}}") + "}" for key, value in attributes.items())
-    connection_options = {"attrs_before": managed_identity_attributes()} if args.managed_identity else {}
     try:
-        return pyodbc.connect(connection_string, autocommit=True, timeout=15, **connection_options)
+        return connect_odbc(connection_string, getattr(args, "login_timeout", 15),
+                            getattr(args, "connect_retries", 0),
+                            token_attributes=managed_identity_attributes if args.managed_identity else None)
     except pyodbc.Error as error:
         raise RuntimeError(f"ODBC connection failed (SQLSTATE {str(error.args[0])[:5]}). Credentials were not logged.") from None
-    finally:
-        connection_options.clear()
+
+
+def requires_page_server_reads(scope, objective, edition):
+    if scope != "DATABASE":
+        return False
+    sku = (objective or "").strip().upper()
+    tier = (edition or "").replace(" ", "").upper()
+    if sku.startswith("HS_") or tier == "HYPERSCALE":
+        return True
+    if sku.startswith(("GP_", "BC_")) or sku == "BASIC" or (sku[:1] in {"S", "P"} and sku[1:].isdecimal()):
+        return False
+    # Elastic pools may not expose a tier in the objective; don't mark unknown Azure tiers hot on physical reads alone.
+    return tier not in {"BASIC", "STANDARD", "PREMIUM", "GENERALPURPOSE", "BUSINESSCRITICAL"}
 
 
 def preflight(connection, args, directory):
     metadata = execute_and_consume(connection,
         "SELECT @@SPID AS session_id, DB_NAME() AS database_name, CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS engine_version, "
         "@@VERSION AS version_string, CONVERT(int, SERVERPROPERTY('EngineEdition')) AS engine_edition, "
-        "CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Edition')) AS service_edition;")[0][0]
+        "CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Edition')) AS service_edition, "
+        "CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective')) AS service_objective;")[0][0]
     write_json(directory / "target-observed.json", metadata)
     if metadata["database_name"] != args.database or metadata["engine_version"] != args.expected_engine_version:
         raise ValueError("Connected database or engine version differs from the requested target.")
@@ -349,12 +363,14 @@ def preflight(connection, args, directory):
     sql = (ROOT / "scripts/validate-search.sql").read_text(encoding="utf-8").replace("__SIZE__", args.size)
     checks = execute_and_consume(connection, sql, (args.query_count, args.k, SIZES[args.size], args.index_name))
     write_json(directory / "population.json", checks)
-    service = metadata["service_edition"]
     return {**metadata, "xe_scope": scope,
-            "requires_page_server_reads": scope == "DATABASE" and (service is None or service.lower() == "hyperscale")}, columns
+            "requires_page_server_reads": requires_page_server_reads(
+                scope, metadata["service_objective"], metadata["service_edition"])}, columns
 
 
 def run_search(args):
+    login_timeout, connect_retries = getattr(args, "login_timeout", 15), getattr(args, "connect_retries", 0)
+    validate_login_options(login_timeout, connect_retries)
     if args.size not in SIZES:
         raise ValueError("Choose a supported YFCC Images size: 10M or 100M.")
     if not 1 <= args.query_count <= MAX_QUERY_COUNT:
@@ -371,7 +387,8 @@ def run_search(args):
     directory = args.output_dir.resolve()
     directory.mkdir(parents=True, exist_ok=False)
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items() if key != "username"}
-    settings.update(warmup_passes=1, vector_type="float32", latency_unit="microseconds",
+    settings.update(login_timeout=login_timeout, connect_retries=connect_retries,
+                    warmup_passes=1, vector_type="float32", latency_unit="microseconds",
                     latency_source="timing SELECT statement-completed XEvent", fallback_verified=False,
                     cache_state="uncontrolled; validation and paired executions can warm pages",
                     execution_protocol="sequential latency SELECT followed by separate recall INSERT SELECT",
@@ -429,6 +446,7 @@ def main(argv=None):
     authentication.add_argument("--managed-identity", action="store_true",
                                 help="Use this Azure VM's system-assigned managed identity.")
     parser.add_argument("--trust-server-certificate", action="store_true")
+    add_login_options(parser)
     args = parser.parse_args(argv)
     try:
         run_search(args)

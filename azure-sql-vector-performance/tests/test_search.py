@@ -75,6 +75,15 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(search.summarize(measured, 10)["read_bearing_count"], 1)
         self.assertEqual(len(measured), 2)
 
+    def test_known_reads_rule_out_hot_even_when_other_counter_is_missing(self):
+        rows = [dict(query_id=i, returned=10, matched=10, ground_truth_count=10, latency_us=None)
+                for i in range(2)]
+        durations = self.parse()
+        durations[0].update(physical_reads=2, page_server_reads=None)
+        durations[1].update(physical_reads=None, page_server_reads=1)
+        measured = search.attach_durations(rows, durations, self.run_id, 1, 10, True)
+        self.assertEqual([row["hot"] for row in measured], [False, False])
+
     def test_truncation_overwrite_and_dropped_events_are_rejected(self):
         for name in ("truncated", "droppedCount", "totalEventsProcessed", "eventCount"):
             root = deepcopy(self.root)
@@ -87,6 +96,22 @@ class EvidenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.parse()
                 self.counters[name] = 0
+
+    def test_page_server_requirement_uses_objective_and_conservative_fallback(self):
+        for scope, objective, tier, expected in (
+                ("DATABASE", "hs_gen5_32", "renamed tier", True),
+                ("DATABASE", "HS_S_Gen5_2", None, True),
+                ("DATABASE", "GP_S_Gen5_2", None, False),
+                ("DATABASE", "BC_Gen5_8", None, False),
+                ("DATABASE", "S2", None, False),
+                ("DATABASE", "ElasticPool", "Hyperscale", True),
+                ("DATABASE", "ElasticPool", "Standard", False),
+                ("DATABASE", None, None, True),
+                ("DATABASE", "new sku", "new tier", True),
+                ("SERVER", None, None, False),
+        ):
+                with self.subTest(scope=scope, objective=objective, tier=tier):
+                    self.assertIs(search.requires_page_server_reads(scope, objective, tier), expected)
 
     def test_missing_duplicate_and_invalid_duration_fail(self):
         for value in (None, "-1", "not a number"):
@@ -455,6 +480,24 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(execute.call_count, 1)
         self.assertEqual(json.loads((self.args.output_dir / "target-observed.json").read_text()), target)
 
+    def test_preflight_observes_service_objective_and_uses_it_for_hot_reads(self):
+        self.args.output_dir.mkdir()
+        target = dict(session_id=61, database_name=self.args.database, engine_version=self.args.expected_engine_version,
+                      engine_edition=5, service_objective="HS_Gen5_32", service_edition=None)
+        permissions = [{"permission_name": p} for p in ("ALTER ANY DATABASE EVENT SESSION", "VIEW DATABASE STATE")]
+        objects = [{"name": event, "object_type": "event"} for event in search.EVENT_NAMES] + [
+            {"name": name, "object_type": kind} for name, kind in
+            (("context_info", "action"), ("session_id", "action"), ("like_i_sql_unicode_string", "pred_compare"))]
+        columns = [{"object_name": event, "name": name, "description": description}
+                   for event in search.EVENT_NAMES for name, description in
+                   (("statement", ""), ("duration", "Time in microseconds"))]
+        with patch.object(search, "execute_and_consume", side_effect=[[[target]], [permissions], [objects], [columns], [[]]]) as sql:
+            observed, _ = search.preflight(object(), self.args, self.args.output_dir)
+        self.assertIn("DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective')", sql.call_args_list[0].args[1])
+        self.assertTrue(observed["requires_page_server_reads"])
+        self.assertEqual(json.loads((self.args.output_dir / "target-observed.json").read_text())["service_objective"],
+                         "HS_Gen5_32")
+
     def test_windows_connection_is_dedicated_autocommit_and_reconnect_disabled(self):
         import pyodbc
         with patch.object(pyodbc, "drivers", return_value=["ODBC Driver 18 for SQL Server"]), \
@@ -508,6 +551,22 @@ class RunnerTests(unittest.TestCase):
         settings = json.loads((self.args.output_dir / "settings.json").read_text())
         self.assertEqual(settings["credential_mode"], "managed identity")
         self.assertNotIn("attrs_before", settings)
+
+    def test_search_cli_login_options_reach_driver_and_settings(self):
+        import pyodbc
+        self.args.trust_server_certificate = False
+        with patch.object(pyodbc, "drivers", return_value=["ODBC Driver 18 for SQL Server"]), \
+                patch.object(pyodbc, "connect") as connect, patch.object(search, "preflight", return_value=({}, [])), \
+                patch.object(search, "run_repetition", return_value={"summary": {}}), redirect_stdout(io.StringIO()):
+            code = search.main(["--size", "10M", "--server", self.args.server, "--database", self.args.database,
+                                "--output-dir", str(self.args.output_dir), "--data-dir", str(self.args.data_dir),
+                                "--trusted-connection", "--expected-engine-version", self.args.expected_engine_version,
+                                "--login-timeout", "42", "--connect-retries", "2"])
+        self.assertEqual(code, 0)
+        self.assertEqual(connect.call_args.kwargs["timeout"], 42)
+        self.assertIn("ConnectRetryCount={0}", connect.call_args.args[0])
+        settings = json.loads((self.args.output_dir / "settings.json").read_text())
+        self.assertEqual((settings["login_timeout"], settings["connect_retries"]), (42, 2))
 
     def test_managed_identity_rejects_conflicting_authentication(self):
         self.args.managed_identity = True

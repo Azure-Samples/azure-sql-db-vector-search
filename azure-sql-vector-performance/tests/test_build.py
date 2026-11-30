@@ -43,6 +43,8 @@ class BuildTests(unittest.TestCase):
         self.connection = Mock()
         self.connection.cursor.side_effect = self.make_cursor
         self.driver = Mock()
+        import pyodbc
+        self.driver.Error = pyodbc.Error
         self.driver.connect.side_effect = self.connect
         driver_patch = patch.dict(sys.modules, {"pyodbc": self.driver})
         driver_patch.start()
@@ -274,6 +276,34 @@ class BuildTests(unittest.TestCase):
             build.build_index(**self.args, replace_existing=True)
         self.assertNotIn("drop", self.events)
 
+    def test_cli_can_replace_exact_named_index_without_prompt(self):
+        self.existing = self.created.copy()
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+            code = build.main(["--size", "10M", "--database", "Vector Test", "--server", "localhost",
+                               "--output-dir", str(self.directory), "--maxdop", "1", "--trusted-connection",
+                               "--index-name", "my_index", "--replace-existing", "--confirm-index-name", "my_index",
+                               "--login-timeout", "45", "--connect-retries", "2"])
+        self.assertEqual(code, 0)
+        self.assertEqual([sql for sql, _ in self.calls if sql.startswith("DROP INDEX")],
+                         ["DROP INDEX [my_index] ON [dbo].[yfcc_10M_documents];"])
+        self.assertEqual(self.driver.connect.call_args.kwargs["timeout"], 45)
+        result = json.loads((self.directory / "result.json").read_text())
+        self.assertEqual((result["login_timeout"], result["connect_retries"]), (45, 2))
+
+    def test_confirmation_token_alone_or_wrong_name_fails_before_connect(self):
+        for replace, name in ((False, "yfcc_vector_index"), (True, "YFCC_VECTOR_INDEX"), (True, "")):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "confirm-index-name"):
+                build.build_index(**self.args, replace_existing=replace, confirm_index_name=name)
+        self.driver.connect.assert_not_called()
+        self.assertFalse(self.directory.exists())
+
+    def test_automation_still_rechecks_index_identity_before_drop(self):
+        self.existing = self.created.copy()
+        self.changed_index = True
+        with self.assertRaisesRegex(ValueError, "changed"):
+            build.build_index(**self.args, replace_existing=True, confirm_index_name="yfcc_vector_index")
+        self.assertNotIn("drop", self.events)
+
     def test_nonvector_index_is_never_replaced(self):
         self.existing["index_id"] = 1
         with patch("builtins.input") as prompt, self.assertRaisesRegex(ValueError, "not a vector index"):
@@ -285,8 +315,9 @@ class BuildTests(unittest.TestCase):
         self.timing.update(create_completed=False, build_seconds=None)
         self.create_error = RuntimeError("original server error")
         with self.assertRaises(RuntimeError) as caught:
-            build.build_index(**self.args)
+            build.build_index(**self.args, connect_retries=2)
         self.assertIs(caught.exception, self.create_error)
+        self.driver.connect.assert_called_once()
         result = json.loads((self.directory / "result.json").read_text())
         self.assertIsNone(result["build_seconds"])
         self.assertFalse(result["create_completed"])

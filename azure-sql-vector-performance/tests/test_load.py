@@ -46,9 +46,8 @@ class LoadTests(unittest.TestCase):
         self.imports = []
         self.verifications = []
         self.pending_chunk = None
-        self.reported_version = "18.6.1.1"
-        self.bcp_help = "-n -z[0|1] -b -e -m -u -U -T"
-        self.sqlcmd_help = "-S -d -U -b -i -v -C -E"
+        self.reported_version = "18.7.0001.1"
+        self.sqlcmd_banner = "Version: v1.10.0"
         self.fail_setup = False
         self.fail_import = None
         self.reject_import = None
@@ -57,11 +56,9 @@ class LoadTests(unittest.TestCase):
 
     def run_tool(self, command, **kwargs):
         if command[-1] == "-v":
-            return subprocess.CompletedProcess(command, 0, f"Version: {self.reported_version}\n", "")
+            return subprocess.CompletedProcess(command, 0, f"Versión del cliente: {self.reported_version}\n", "")
         if command[-1] == "-?":
-            return subprocess.CompletedProcess(command, 0, self.sqlcmd_help, "")
-        if len(command) == 1:
-            return subprocess.CompletedProcess(command, 1, self.bcp_help, "")
+            return subprocess.CompletedProcess(command, 0, self.sqlcmd_banner, "")
         if "in" in command:
             self.assertIsNone(self.pending_chunk)
             native = Path(command[command.index("in") + 1])
@@ -194,8 +191,7 @@ class LoadTests(unittest.TestCase):
         self.assertFalse(self.output_dir.exists())
 
     def test_managed_identity_is_used_for_setup_every_import_and_every_verification(self):
-        self.bcp_help += " -G -P"
-        self.sqlcmd_help = "Version: 18.6.1.1\n" + self.sqlcmd_help.replace(" -v", "") + " -G -P"
+        self.sqlcmd_banner = "Version du client : 18.6.0002.1 Linux"
         with patch.object(load.sys, "platform", "linux"), \
                 patch.object(auth, "managed_identity_token", return_value=b"fixture") as token:
             load.load_data(**{**self.args, "username": None, "managed_identity": True})
@@ -238,12 +234,10 @@ class LoadTests(unittest.TestCase):
         self.run.assert_not_called()
         self.assertFalse(self.output_dir.exists())
 
-    def test_managed_identity_requires_odbc_sqlcmd_with_token_options(self):
-        self.bcp_help += " -G -P"
-        for help_text in ("Version: v1.10.0 -G -P", "Version: 17.7.1.1 -G -P",
-                          "Version: 18.6.1.1 " + self.sqlcmd_help):
-            self.sqlcmd_help = help_text
-            with self.subTest(help_text=help_text), patch.object(load.sys, "platform", "linux"):
+    def test_managed_identity_requires_odbc_sqlcmd_18(self):
+        for banner in ("Version: v1.10.0\nExample: localhost 127.0.0.1", "Version: 17.7.1.1", "unknown"):
+            self.sqlcmd_banner = banner
+            with self.subTest(banner=banner), patch.object(load.sys, "platform", "linux"):
                 with self.assertRaises(ValueError):
                     load.load_data(**{**self.args, "username": None, "managed_identity": True})
         self.assertFalse(self.imports)
@@ -251,8 +245,7 @@ class LoadTests(unittest.TestCase):
 
     def test_managed_identity_rejects_legacy_linux_z_flag_before_table_creation(self):
         self.reported_version = "18.6.2.1"
-        self.bcp_help = self.bcp_help.replace("-z[0|1]", "-z") + " -G -P"
-        with patch.object(load.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "legacy -z-only"):
+        with patch.object(load.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "18.7.1.1"):
             load.load_data(**{**self.args, "username": None, "managed_identity": True})
         self.assertFalse(self.imports)
         self.assertFalse(self.output_dir.exists())
@@ -305,17 +298,34 @@ class LoadTests(unittest.TestCase):
         for version in ("18.6.1.0", "17.0.4055.5", "unknown"):
             with self.subTest(version=version):
                 self.reported_version = version
-                with self.assertRaisesRegex(ValueError, "18.6.1.1"):
+                with patch.object(load.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "18.6.1.1"):
                     load.load_data(**self.args)
                 self.assertFalse(self.output_dir.exists())
         self.assertEqual(len(self.run.call_args_list), 3)
 
-    def test_missing_native_bcp_option_or_sqlcmd_option_fails_before_staging(self):
-        for attribute, help_text in (("bcp_help", "-n -b -e -m"), ("sqlcmd_help", "-S -d -U -b -i")):
-            with self.subTest(tool=attribute), patch.object(self, attribute, help_text):
-                with self.assertRaisesRegex(ValueError, "options"):
-                    load.load_data(**self.args)
-                self.assertFalse(self.output_dir.exists())
+    def test_sqlcmd_rejecting_variable_probe_stops_before_staging(self):
+        def probe(command, **kwargs):
+            if command[-1] == "-?":
+                self.assertIn("-v", command)
+                self.assertNotIn("-S", command)
+                raise subprocess.CalledProcessError(1, command)
+            return self.run_tool(command, **kwargs)
+        self.run.side_effect = probe
+        with self.assertRaises(subprocess.CalledProcessError):
+            load.load_data(**self.args)
+        self.assertFalse(self.output_dir.exists())
+
+    def test_wsl_bcp_uses_linux_floor_even_from_windows(self):
+        self.reported_version = "18.6.2.1"
+        with patch.object(load.sys, "platform", "win32"), self.assertRaisesRegex(ValueError, "18.7.1.1"):
+            load.load_data(**self.args, wsl="Ubuntu")
+        self.assertFalse(self.output_dir.exists())
+
+    def test_unix_odbc_sqlcmd_cannot_supply_v_for_sql_login(self):
+        self.sqlcmd_banner = "Version 18.6.0002.1 Linux"
+        with patch.object(load.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "sqlcmd -v"):
+            load.load_data(**self.args)
+        self.assertFalse(self.output_dir.exists())
 
     def test_sql_target_or_schema_failure_happens_before_conversion(self):
         self.fail_setup = True

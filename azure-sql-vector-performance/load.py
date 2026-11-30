@@ -16,7 +16,6 @@ from download import DEFAULT_DATA_DIR, SIZES
 ROOT = Path(__file__).resolve().parent
 DIMENSIONS = 1280
 QUERY_COUNT = 100000
-MIN_BCP_VERSION = (18, 6, 1, 1)
 
 
 def tool_command(name, executable, wsl):
@@ -47,36 +46,33 @@ def run_sql_script(command, script, variables, environment, managed_identity):
     return run_sql_tool(command, environment, managed_identity)
 
 
-def check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection=False,
-                managed_identity=False):
-    version = subprocess.run(bcp_command + ["-v"], check=True, capture_output=True,
-                             text=True, env=environment).stdout
-    match = re.search(r"Version:\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\b", version, re.IGNORECASE)
-    if not match or tuple(map(int, match.groups())) < MIN_BCP_VERSION:
-        raise ValueError("BCP must report version 18.6.1.1 or newer for native float32 vectors.")
+def tool_version(banner):
+    match = re.search(r"\bv?(\d+(?:\.\d+){2,3})\b", banner)
+    if not match or match[1].count(".") != 3:
+        return ()
+    return tuple(map(int, match[1].split(".")))
+
+
+def check_tools(bcp_command, sqlcmd_command, environment, *, unix_tools, managed_identity):
+    def probe(command):
+        result = subprocess.run(command, check=True, capture_output=True, text=True, errors="replace",
+                                stdin=subprocess.DEVNULL, timeout=15, env=environment)
+        return result.stdout + result.stderr
+
+    version = probe(bcp_command + ["-v"])
+    minimum = (18, 7, 1, 1) if unix_tools else (18, 6, 1, 1)
+    if tool_version(version) < minimum:
+        raise ValueError(f"Native -z0 loading requires BCP {'.'.join(map(str, minimum))} or newer on this platform.")
     print(version.strip(), flush=True)
-    bcp_help = subprocess.run(bcp_command, check=False, capture_output=True, text=True, env=environment)
-    if managed_identity and not re.search(r"-z\s*\[0\|1\]", bcp_help.stdout + bcp_help.stderr):
-        raise ValueError("Managed-identity loading requires BCP advertising -z[0|1], as in BCP 18.7.1.1. "
-                         "The legacy -z-only Linux client does not accept -z0.")
-    sqlcmd_help = subprocess.run(sqlcmd_command + ["-?"], check=True, capture_output=True,
-                                text=True, env=environment)
+    # ODBC sqlcmd reports its four-part version with -?. No probe supplies a server or runs SQL.
     if managed_identity:
-        sqlcmd_version = re.search(r"Version\s*:?\s*(\d+)\.(\d+)\.(\d+)\.(\d+)\b",
-                                  sqlcmd_help.stdout + sqlcmd_help.stderr, re.IGNORECASE)
-        if not sqlcmd_version or tuple(map(int, sqlcmd_version.groups())) < (18, 0, 0, 0):
+        if tool_version(probe(sqlcmd_command + ["-?"])) < (18, 0, 0, 0):
             raise ValueError("Managed-identity loading requires ODBC sqlcmd 18 or newer, not Go sqlcmd.")
-    bcp_auth = ["-G", "-P"] if managed_identity else ["-T" if trusted_connection else "-U"]
-    sqlcmd_auth = ["-G", "-P"] if managed_identity else ["-E" if trusted_connection else "-U"]
-    for name, result, options in (
-        ("BCP", bcp_help, ["-n", "-z", "-b", "-e", "-m"] + bcp_auth
-         + (["-u"] if trust_server_certificate else [])),
-        ("sqlcmd", sqlcmd_help, ["-S", "-d", "-b", "-i"] + ([] if managed_identity else ["-v"]) + sqlcmd_auth
-         + (["-C"] if trust_server_certificate else [])),
-    ):
-        help_text = result.stdout + result.stderr
-        if any(option not in help_text for option in options):
-            raise ValueError(f"{name} does not advertise the required command-line options.")
+    else:
+        banner = probe(sqlcmd_command + ["-v", "YfccProbe=1", "-?"])
+        if unix_tools and tool_version(banner):
+            raise ValueError("This SQL-login/WSL load path needs sqlcmd -v, which Unix ODBC sqlcmd does not support. "
+                             "Use sqlcmd (Go) with -v, or run --managed-identity directly on a Linux Azure VM.")
 
 
 def validate_sources(dataset, size):
@@ -183,7 +179,8 @@ def load_data(size, data_dir, server, database, username=None, wsl=None, bcp=Non
     environment = os.environ.copy()
     environment.pop("SQLCMDPASSWORD", None)
     environment.pop("OSQLPASSWORD", None)
-    check_tools(bcp_command, sqlcmd_command, environment, trust_server_certificate, trusted_connection, managed_identity)
+    check_tools(bcp_command, sqlcmd_command, environment,
+                unix_tools=bool(wsl) or sys.platform != "win32", managed_identity=managed_identity)
     sqlcmd_command += connection + sqlcmd_auth + ["-b"] + (["-C"] if trust_server_certificate else [])
     create_script = tool_path(ROOT / "scripts/setup/create-table.sql", wsl)
     verify_script = tool_path(ROOT / "scripts/setup/load-data.sql", wsl)
@@ -280,7 +277,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         load_data(**vars(args))
-    except (OSError, ValueError, EOFError, struct.error, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, EOFError, struct.error, subprocess.SubprocessError) as error:
         print(f"Load stopped: {error}. Files and any committed rows were retained. No retry was attempted.", file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:

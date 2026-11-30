@@ -115,11 +115,27 @@ above validated managed-identity authentication and database-scoped XEvents on
 Azure SQL build `12.0.2000.8`; use the Linux managed-identity instructions for
 that workflow. Local SQL Server results do not establish Azure SQL performance.
 
+### Tested environments
+
+| What was tested | Client OS and Python | SQL and client tools |
+| --- | --- | --- |
+| Live 10M load/build/search, Azure SQL | Ubuntu 24.04.4 LTS; CPython 3.12.3 | Hyperscale `12.0.2000.8`; ODBC Driver 18.6.2.1, ODBC sqlcmd 18.6.2.1, BCP 18.7.1.1; system-assigned managed identity |
+| Live 10M load/build/search, local SQL Server | Windows; exact OS and Python patch versions not recorded | SQL Server `18.0.251.0`, Windows authentication; exact driver/BCP/sqlcmd builds not recorded |
+| Offline unit suite (no SQL endpoint) | Windows 11 build 26200; CPython 3.12.10 | pyodbc 5.4.0, azure-identity 1.27.0; database and bulk imports mocked |
+
+Python 3.11 is the minimum, not a claim that every newer Python/OS combination
+was tested. [requirements.txt](requirements.txt) gives the package ranges, not
+a lockfile for the historical live runs. The matrix has no live macOS or
+Windows-to-WSL result.
+
 - Install Python 3.11 or newer and the packages in [requirements.txt](requirements.txt).
 - Install [Microsoft ODBC Driver 18](https://learn.microsoft.com/en-us/sql/connect/odbc/download-odbc-driver-for-sql-server).
 - Install [BCP](https://learn.microsoft.com/en-us/sql/tools/bcp/bcp-download-install)
-  reporting version 18.6.1.1 or newer and [sqlcmd](https://learn.microsoft.com/en-us/sql/tools/sqlcmd/sqlcmd-download-install).
-  Native float32 vector transfer requires `-n -z0`.
+  and [sqlcmd](https://learn.microsoft.com/en-us/sql/tools/sqlcmd/sqlcmd-download-install).
+  For `-n -z0`, the loader requires BCP **18.6.1.1+ on Windows** or **18.7.1.1+
+  for Unix tools (including WSL)**. The loader checks the numeric version, not
+  the wording of the help page. SQL-login and Windows-auth loads need sqlcmd
+  with `-v` script variables; Unix ODBC sqlcmd does not implement that switch.
 - Prepare a dedicated user database supporting `VECTOR(1280)`, DiskANN,
   `TOP ... WITH APPROXIMATE`, and `FORCE_ANN_ONLY`. Enable any required preview
   features yourself; the scripts do not change server or database settings.
@@ -165,6 +181,14 @@ output directory. Search accepts 1-1,000 queries per repetition; larger counts
 are rejected before connecting. This is the sample's validated ring-buffer
 collection limit, not a SQL search limit. Use a stage's `--help` for more options.
 
+For slow connections, build and search accept `--login-timeout 45 --connect-retries 2`,
+for example. The timeout is seconds per initial login (default 15); retries are
+additional attempts (default 0, maximum 5), one second apart, for connectivity
+or timeout SQLSTATEs `08001`, `08S01`, `HYT00`, and `HYT01` only. Both settings
+are recorded. Neither setting limits query execution. Once connected, driver
+reconnection stays disabled (`ConnectRetryCount=0`): no CREATE or search is
+replayed, and XEvents remain attributable to the original SQL session.
+
 SQL authentication uses `--username` instead of `--trusted-connection` and hidden
 password prompts. Passwords are not cached. The default 10M load requires about
 205 prompts, so the tested local workflow uses Windows authentication. Windows
@@ -182,7 +206,7 @@ and `VIEW DATABASE STATE`. Azure resource-management permissions alone do not
 grant SQL database access. The scripts do not create users or grant permissions.
 
 Install the packages in [requirements.txt](requirements.txt), **BCP 18.7.1.1 or
-newer advertising `-z[0|1]`**, and **ODBC sqlcmd 18 or newer** (not Go sqlcmd).
+newer**, and **ODBC sqlcmd 18 or newer** (not Go sqlcmd).
 The older Linux BCP 18.6.2.1 advertises only `-z` and rejects `-z0`, despite
 passing the version floor used by the local Windows workflow. Loading with managed
 identity is supported directly on Linux, not through the Windows WSL wrapper.
@@ -309,8 +333,12 @@ Equal row counts do not prove identical neighbors across the two executions.
 The second can benefit from the first, so this is not a single-search throughput
 test. Validation and warm-up can warm pages; neither cold-cache nor warm-plan-cache
 execution is claimed. Hot data reads require zero physical reads and, on Hyperscale,
-zero page-server reads. Missing required counters mean unknown. Read-bearing results
-are retained, and absence of fallback is not independently verified.
+zero page-server reads. Search records the service objective (`HS_...` identifies
+Hyperscale) and edition. For pooled or unrecognized objectives it also checks
+the tier; if neither identifies a known non-Hyperscale tier, page-server reads
+are required rather than assuming hot data. A positive required counter rules
+out hot data; otherwise a missing required counter means unknown. Read-bearing
+results are retained, and absence of fallback is not independently verified.
 
 ## Results And Recovery
 
@@ -327,7 +355,11 @@ Existing outputs are never overwritten. Loading does not drop or truncate tables
 An existing empty staging directory is allowed, but setup still refuses existing
 destination tables. Nonempty staging requires inspection before another attempt.
 Build replacement requires `--replace-existing` and confirmation of the exact
-index name; search never replaces indexes. Failed chunks and available evidence
+index name. By default the runner prompts; for unattended runs use both
+`--replace-existing --confirm-index-name NAME`, where `NAME` matches `--index-name`
+exactly, including case. The confirmation alone never authorizes a drop. Both
+paths recheck the index identity immediately before dropping it; neither can
+replace a non-vector index. Search never replaces indexes. Failed chunks and available evidence
 remain for inspection. Earlier BCP transactions may have committed, so never
 replay a failed load blindly. No automatic rollback or resume is performed.
 

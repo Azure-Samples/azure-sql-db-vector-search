@@ -8,7 +8,7 @@ import sys
 import uuid
 import warnings
 
-from auth import managed_identity_attributes
+from auth import add_login_options, connect_odbc, managed_identity_attributes, validate_login_options
 from download import SIZES
 
 
@@ -146,7 +146,11 @@ def recover_result(directory):
 
 def build_index(size, server, database, output_dir, maxdop, expected_engine_version=None,
                 username=None, trusted_connection=False, trust_server_certificate=False,
-                index_name="yfcc_vector_index", repetition=1, replace_existing=False, managed_identity=False):
+                index_name="yfcc_vector_index", repetition=1, replace_existing=False, managed_identity=False,
+                *, confirm_index_name=None, login_timeout=15, connect_retries=0):
+    validate_login_options(login_timeout, connect_retries)
+    if confirm_index_name is not None and (not replace_existing or confirm_index_name != index_name):
+        raise ValueError("--confirm-index-name requires --replace-existing and must match --index-name exactly.")
     if (size not in SIZES or not isinstance(maxdop, int) or maxdop < 0
             or not isinstance(repetition, int) or repetition < 1):
         raise ValueError("Choose a supported size, nonnegative MAXDOP, and positive repetition.")
@@ -178,7 +182,7 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         "execution_mode": "top-level CREATE in timed SQL batch", "timing_sql": timing_sql,
         "timer": "SYSUTCDATETIME / DATEDIFF_BIG(nanosecond), not monotonic",
         "cache_state": "uncontrolled; pre-build population validation may warm pages",
-        "server": server, "database": database,
+        "server": server, "database": database, "login_timeout": login_timeout, "connect_retries": connect_retries,
         "credential_mode": "managed identity" if managed_identity else
                            ("windows" if trusted_connection else "hidden SQL password prompt"),
     }
@@ -188,7 +192,6 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
     connection = None
     password = None
     attributes = {}
-    connection_options = {}
     connection_string = None
     phase = "connect"
     try:
@@ -206,10 +209,8 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
                 password = getpass.getpass("SQL password: ")
             attributes.update(UID=username, PWD=password)
         connection_string = ";".join(name + "={" + value.replace("}", "}}") + "}" for name, value in attributes.items())
-        if managed_identity:
-            connection_options["attrs_before"] = managed_identity_attributes()
-        connection = pyodbc.connect(connection_string, autocommit=True, timeout=15, **connection_options)
-        connection_options.clear()
+        connection = connect_odbc(connection_string, login_timeout, connect_retries,
+                                  token_attributes=managed_identity_attributes if managed_identity else None)
         connection_string = None
         attributes.clear()
         execute_and_consume(connection, "SET NOCOUNT ON; SET XACT_ABORT ON; SET IMPLICIT_TRANSACTIONS OFF; SET LOCK_TIMEOUT 10000;")
@@ -239,7 +240,8 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
                 raise ValueError("The named index is not a vector index; it will not be replaced.")
             if not replace_existing:
                 raise ValueError("Index already exists. Use --replace-existing only if replacement is intended.")
-            answer = input(f"Drop only [{index_name}] on {table} before timing? Type the index name to confirm: ")
+            answer = confirm_index_name if confirm_index_name is not None else input(
+                f"Drop only [{index_name}] on {table} before timing? Type the index name to confirm: ")
             if answer != index_name:
                 raise ValueError("Existing index left unchanged; replacement was not authorized.")
             if read_index(connection, table, index_name) != existing:
@@ -297,7 +299,6 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
         original_error = sys.exc_info()[1]
         password = connection_string = None
         attributes.clear()
-        connection_options.clear()
         try:
             if connection is not None:
                 connection.close()
@@ -323,7 +324,9 @@ def main(argv=None):
     authentication.add_argument("--managed-identity", action="store_true",
                                 help="Use this Azure VM's system-assigned managed identity.")
     parser.add_argument("--trust-server-certificate", action="store_true")
-    parser.add_argument("--replace-existing", action="store_true", help="Allow prompting to replace only the named vector index.")
+    add_login_options(parser)
+    parser.add_argument("--replace-existing", action="store_true", help="Allow replacing only the named vector index.")
+    parser.add_argument("--confirm-index-name", help="With --replace-existing, give the exact index name instead of prompting.")
     parser.add_argument("--index-name", default="yfcc_vector_index")
     parser.add_argument("--repetition", type=int, default=1, help="Label only; each invocation builds once.")
     args = vars(parser.parse_args(argv))
