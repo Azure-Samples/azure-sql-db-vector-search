@@ -1,15 +1,20 @@
+import hashlib
+import json
 import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import download
 import load
+import search
 
 
 @unittest.skipUnless(os.environ.get("MSSQL_VECTOR_LIVE_TEST") == "1", "live SQL test is opt-in")
@@ -40,6 +45,10 @@ class LiveLoadTests(unittest.TestCase):
             (dataset / "groundtruth.bin").write_bytes(
                 struct.pack("<II6i6f", 2, 3, 2, 0, 1, 1, 2, 0, 0.125, 2.5, 4.0, 0.5, 1.25, 8.0)
             )
+            urls = download.get_yfcc_urls("10M")
+            files = {name: download.describe_file(dataset / name, urls[role]) for name, role in load.SOURCE_FILES}
+            (dataset / "manifest.json").write_text(json.dumps(download.build_manifest("10M", files), indent=2),
+                                                   encoding="utf-8")
 
             load.load_data(
                 size="10M", data_dir=data_dir, server=server, database=database, username=username,
@@ -47,6 +56,19 @@ class LiveLoadTests(unittest.TestCase):
                 trust_server_certificate=trust_server_certificate,
             )
             self.assertFalse(list((dataset / "bcp").iterdir()))
+
+            # Search's own receipt query must find this load's fingerprints tied to the current tables.
+            connection = search.connect(SimpleNamespace(
+                server=server, database=database, username=username, trusted_connection=False,
+                managed_identity=False, trust_server_certificate=trust_server_certificate))
+            try:
+                receipt = search.read_load_receipt(connection, "10M")
+            finally:
+                connection.close()
+            search.check_load_receipt(receipt, load.read_manifest(dataset, "10M"))
+            self.assertEqual([receipt[0][f"{name.removesuffix('.bin')}_sha256"] for name, _ in load.SOURCE_FILES],
+                             [hashlib.sha256((dataset / name).read_bytes()).hexdigest()
+                              for name, _ in load.SOURCE_FILES])
 
             trust_option = ["-u"] if trust_server_certificate else []
             environment = os.environ.copy()

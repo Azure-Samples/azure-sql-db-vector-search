@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 from auth import add_login_options, connect_odbc, managed_identity_attributes, validate_login_options
 from download import DEFAULT_DATA_DIR, SIZES
+from load import SOURCE_FILES, read_manifest
 
 
 ROOT = Path(__file__).resolve().parent
@@ -329,7 +330,35 @@ def requires_page_server_reads(scope, objective, edition):
     return tier not in {"BASIC", "STANDARD", "PREMIUM", "GENERALPURPOSE", "BUSINESSCRITICAL"}
 
 
-def preflight(connection, args, directory):
+def read_load_receipt(connection, size):
+    prefix = f"dbo.yfcc_{size}_"
+    return execute_and_consume(connection,
+        f"SET NOCOUNT ON; IF OBJECT_ID(N'{prefix}load_receipt', N'U') IS NULL "
+        "THROW 50215, 'No verified-load receipt exists for this dataset; load it into an empty database.', 1; "
+        "SELECT receipt_version, dataset, base_sha256, queries_sha256, groundtruth_sha256, "
+        "CONVERT(varchar(19), loaded_utc, 126) AS loaded_utc, "
+        f"IIF(documents_object_id = OBJECT_ID(N'{prefix}documents', N'U') "
+        f"AND queries_object_id = OBJECT_ID(N'{prefix}queries', N'U') "
+        f"AND groundtruth_object_id = OBJECT_ID(N'{prefix}groundtruth', N'U'), 1, 0) AS tables_match "
+        f"FROM {prefix}load_receipt;")[0]
+
+
+def check_load_receipt(rows, manifest):
+    if not rows:
+        raise ValueError("The target database has no verified-load receipt for this dataset.")
+    expected = {"receipt_version": 1, "dataset": manifest["dataset"], "tables_match": 1,
+                **{f"{name.removesuffix('.bin')}_sha256": manifest["files"][name]["sha256"]
+                   for name, _ in SOURCE_FILES}}
+    observed = dict(rows[0])
+    loaded_utc = observed.pop("loaded_utc", None)
+    # Serialized comparison also distinguishes 1 from true, so only the loader's exact row matches.
+    if (len(rows) != 1 or type(loaded_utc) is not str
+            or json.dumps(observed, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+        raise ValueError("The target database's verified-load receipt does not match the requested dataset "
+                         "manifest or its current tables. Search requires a load of exactly these source files.")
+
+
+def preflight(connection, args, directory, manifest):
     metadata = execute_and_consume(connection,
         "SELECT @@SPID AS session_id, DB_NAME() AS database_name, CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS engine_version, "
         "@@VERSION AS version_string, CONVERT(int, SERVERPROPERTY('EngineEdition')) AS engine_edition, "
@@ -338,6 +367,10 @@ def preflight(connection, args, directory):
     write_json(directory / "target-observed.json", metadata)
     if metadata["database_name"] != args.database or metadata["engine_version"] != args.expected_engine_version:
         raise ValueError("Connected database or engine version differs from the requested target.")
+    receipt = read_load_receipt(connection, args.size)
+    write_json(directory / "load-receipt-observed.json", receipt)
+    check_load_receipt(receipt, manifest)
+    write_json(directory / "manifest.json", manifest)
     scope = "DATABASE" if metadata["engine_edition"] in (5, 12) else "SERVER"
     permissions = {row["permission_name"] for row in execute_and_consume(connection,
         f"SELECT permission_name FROM sys.fn_my_permissions(NULL, '{scope}');")[0]}
@@ -363,7 +396,7 @@ def preflight(connection, args, directory):
     sql = (ROOT / "scripts/validate-search.sql").read_text(encoding="utf-8").replace("__SIZE__", args.size)
     checks = execute_and_consume(connection, sql, (args.query_count, args.k, SIZES[args.size], args.index_name))
     write_json(directory / "population.json", checks)
-    return {**metadata, "xe_scope": scope,
+    return {**metadata, "xe_scope": scope, "verified_load_receipt": receipt[0],
             "requires_page_server_reads": requires_page_server_reads(
                 scope, metadata["service_objective"], metadata["service_edition"])}, columns
 
@@ -377,12 +410,9 @@ def run_search(args):
         raise ValueError(f"Use 1..{MAX_QUERY_COUNT} queries per repetition with the ring-buffer collector.")
     if args.maxdop != 1 or args.k < 1 or args.repetitions < 1:
         raise ValueError("Use MAXDOP=1, positive k and repetitions.")
-    manifest_path = args.data_dir / f"yfcc-images-{args.size}" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if (manifest["dataset"] != f"yfcc-images-{args.size}" or manifest["document_count"] != SIZES[args.size]
-            or manifest["dimensions"] != args.dimension or manifest["metric"] != args.metric
-            or manifest["vector_dtype"] != "float32" or args.k > manifest["ground_truth_k"]
-            or args.query_count > manifest["query_count"]):
+    manifest = read_manifest(args.data_dir / f"yfcc-images-{args.size}", args.size)
+    if (manifest["dimensions"] != args.dimension or manifest["metric"] != args.metric
+            or args.k > manifest["ground_truth_k"] or args.query_count > manifest["query_count"]):
         raise ValueError("Dataset manifest does not match the requested corpus, metric, dimensions, or query range.")
     directory = args.output_dir.resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -395,12 +425,11 @@ def run_search(args):
                     credential_mode="managed identity" if args.managed_identity else
                                     ("windows" if args.trusted_connection else "hidden SQL password prompt"))
     write_json(directory / "settings.json", settings)
-    write_json(directory / "manifest.json", manifest)
     connection = None
     result = {"status": "failed", "repetitions": []}
     try:
         connection = connect(args)
-        target, columns = preflight(connection, args, directory)
+        target, columns = preflight(connection, args, directory, manifest)
         settings.update(target)
         write_json(directory / "target.json", target)
         print("Running one discarded warm-up pass.", flush=True)

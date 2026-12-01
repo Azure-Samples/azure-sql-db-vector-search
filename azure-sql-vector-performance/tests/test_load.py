@@ -1,7 +1,10 @@
 from contextlib import ExitStack, redirect_stdout
+import hashlib
 import io
+import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -13,7 +16,14 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import benchmark
 import auth
+import download
 import load
+
+
+def write_manifest(dataset, size="10M"):
+    urls = download.get_yfcc_urls(size)
+    files = {name: download.describe_file(dataset / name, urls[role]) for name, role in load.SOURCE_FILES}
+    (dataset / "manifest.json").write_text(json.dumps(download.build_manifest(size, files), indent=2), encoding="utf-8")
 
 
 class LoadTests(unittest.TestCase):
@@ -41,10 +51,14 @@ class LoadTests(unittest.TestCase):
         (self.dataset / "groundtruth.bin").write_bytes(
             struct.pack("<II6i6f", 3, 2, 2, 0, 1, 2, 4, 3, 0.125, 2.5, 0.5, 4.0, 1.0, 8.0)
         )
+        write_manifest(self.dataset)
+        self.originals = {path.name: path.read_bytes() for path in self.dataset.iterdir()}
         self.args = dict(size="10M", data_dir=self.root, server="localhost,1433",
                          database="Vector Test", username="benchmark_user", batch_size=1, chunk_rows=2)
         self.imports = []
         self.verifications = []
+        self.receipts = []
+        self.after_setup = None
         self.pending_chunk = None
         self.reported_version = "18.7.0001.1"
         self.sqlcmd_banner = "Version: v1.10.0"
@@ -73,22 +87,136 @@ class LoadTests(unittest.TestCase):
         elif "-i" in command:
             script = Path(command[command.index("-i") + 1])
             self.assertTrue(script.is_file())
+            environment = kwargs["env"]
+            if command[0] == "wsl.exe":
+                # Like wsl.exe, expose only WSLENV-listed names to Linux, spelled as listed there.
+                windows = {name.upper(): value for name, value in environment.items()}
+                listed = [entry.split("/", 1)[0] for entry in environment["WSLENV"].split(":")]
+                environment = {name: windows[name.upper()] for name in listed if name.upper() in windows}
+            variables = {name: environment[name] for name in re.findall(r"\$\((\w+)\)", script.read_text())}
             if script.name == "create-table.sql":
                 self.assertFalse(self.imports)
                 self.assertFalse(list(self.output_dir.iterdir()))
                 if self.fail_setup:
                     raise subprocess.CalledProcessError(1, command)
+                if self.after_setup:
+                    self.after_setup()
+            elif script.name == "record-load.sql":
+                self.assertIsNone(self.pending_chunk)
+                self.assertFalse(list(self.output_dir.iterdir()))
+                self.receipts.append(variables)
             else:
                 self.assertEqual(script.name, "load-data.sql")
                 self.assertTrue(self.pending_chunk.is_file())
-                variables = (dict(value.split("=", 1) for value in command[command.index("-v") + 1:])
-                             if "-v" in command else
-                             {name: kwargs["env"][name] for name in re.findall(r"\$\((\w+)\)", script.read_text())})
                 self.verifications.append(variables)
                 if len(self.verifications) == self.fail_verification:
                     raise subprocess.CalledProcessError(1, command)
                 self.pending_chunk = None
         return subprocess.CompletedProcess(command, 0, "", "")
+
+    def mutate(self, filename, offset=None, layout="", *values, append=b""):
+        path = self.dataset / filename
+        payload = bytearray(path.read_bytes())
+        if offset is not None:
+            struct.pack_into(layout, payload, offset, *values)
+        path.write_bytes(bytes(payload) + append)
+
+    def reset_attempt(self):
+        for name, payload in self.originals.items():
+            (self.dataset / name).write_bytes(payload)
+        shutil.rmtree(self.output_dir, ignore_errors=True)
+        self.imports, self.verifications, self.receipts = [], [], []
+        self.pending_chunk = self.after_setup = None
+        self.run.reset_mock()
+
+    def test_success_records_manifest_digests_once_after_every_verification(self):
+        load.load_data(**self.args)
+        digests = {name: hashlib.sha256(self.originals[name]).hexdigest() for name, _ in load.SOURCE_FILES}
+        self.assertEqual(self.receipts, [{
+            "DatasetSize": "10M", "ExpectedDatabase": "Vector Test", "BaseSha256": digests["base.bin"],
+            "QueriesSha256": digests["queries.bin"], "GroundTruthSha256": digests["groundtruth.bin"]}])
+        last = self.run.call_args_list[-1].args[0]
+        self.assertEqual(Path(last[last.index("-i") + 1]).name, "record-load.sql")
+        self.assertEqual(len(self.verifications), 7)
+
+    def test_missing_or_noncanonical_manifest_fails_before_tools(self):
+        path = self.dataset / "manifest.json"
+        text = path.read_text(encoding="utf-8")
+        manifest = json.loads(text)
+        files = manifest["files"]
+        other_url = download.get_yfcc_urls("100M")["base"]
+        shallower = {**files["groundtruth.bin"], "width": 1, "bytes": 8 + 3 * 8}
+        cases = {
+            "missing": None, "not JSON": "{",
+            "duplicate key": text.replace('"version": 1,', '"version": 1, "version": 1,', 1),
+            "extra key": {**manifest, "note": "unverified"},
+            "boolean version": {**manifest, "version": True},
+            "float count": {**manifest, "document_count": 5.0},
+            "uppercase digest": {**manifest, "files": {**files, "base.bin": {
+                **files["base.bin"], "sha256": files["base.bin"]["sha256"].upper()}}},
+            "short digest": {**manifest, "files": {**files, "queries.bin": {
+                **files["queries.bin"], "sha256": files["queries.bin"]["sha256"][:-1]}}},
+            "other dataset URL": {**manifest, "files": {**files, "base.bin": {**files["base.bin"], "url": other_url}}},
+            "extra file": {**manifest, "files": {**files, "extra.bin": files["base.bin"]}},
+            "missing file": {**manifest, "files": {name: files[name] for name in ("base.bin", "queries.bin")}},
+            "GT depth differs from file": {**manifest, "ground_truth_k": 1,
+                                           "files": {**files, "groundtruth.bin": shallower}},
+        }
+        for name, value in cases.items():
+            with self.subTest(name):
+                if value is None:
+                    path.unlink()
+                else:
+                    path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "manifest"):
+                    load.load_data(**self.args)
+                self.run.assert_not_called()
+                self.assertFalse(self.output_dir.exists())
+        self.assertFalse(self.receipts)
+
+    def test_same_size_gt_changes_in_either_section_fail_before_tools(self):
+        for name, offset, layout, values in (("neighbor order", 8, "<2i", (0, 2)),
+                                             ("finite distance", 8 + 6 * 4, "<f", (0.25,))):
+            with self.subTest(name):
+                self.reset_attempt()
+                self.mutate("groundtruth.bin", offset, layout, *values)
+                with self.assertRaisesRegex(ValueError, "groundtruth.bin does not match its manifest SHA-256"):
+                    load.load_data(**self.args)
+                self.run.assert_not_called()
+                self.assertFalse(self.output_dir.exists())
+
+    def test_source_changes_reaching_the_converter_block_final_chunk_and_receipt(self):
+        documents, queries, truth = ("documents-0000000004.bcp.part", "queries-0000000002.bcp.part",
+                                     "groundtruth-0000000002.bcp.part")
+        cases = (
+            ("base finite value before load", False, ("base.bin", 8, "<f", 0.75), {}, 2, documents),
+            ("base finite value after validation", True, ("base.bin", 8 + 4 * 12 + 8, "<f", 6.5), {}, 2, documents),
+            ("queries finite value before load", False, ("queries.bin", 8 + 12, "<f", 7.0), {}, 4, queries),
+            ("base bytes appended after validation", True, ("base.bin",), {"append": b"\0" * 4}, 2, documents),
+            ("base header after validation", True, ("base.bin", 0, "<II", 4, 3), {}, 0, None),
+            ("GT neighbor order after validation", True, ("groundtruth.bin", 8, "<2i", 0, 2), {}, 6, truth),
+            ("GT finite distance after validation", True, ("groundtruth.bin", 8 + 11 * 4, "<f", 9.0), {}, 6, truth),
+            ("GT bytes appended after validation", True, ("groundtruth.bin",), {"append": b"\0" * 4}, 6, truth),
+        )
+        for name, after_validation, change, options, imported, retained in cases:
+            with self.subTest(name):
+                self.reset_attempt()
+                if after_validation:
+                    self.after_setup = lambda: self.mutate(*change, **options)
+                else:
+                    self.mutate(*change, **options)
+                with self.assertRaisesRegex(ValueError, "SHA-256|header changed"):
+                    load.load_data(**self.args)
+                self.assertEqual(len(self.imports), imported)
+                self.assertEqual([path.name for path in self.output_dir.iterdir()], [retained] if retained else [])
+                self.assertFalse(self.receipts)
+
+    def test_failed_final_verification_records_no_receipt(self):
+        self.fail_verification = 7
+        with self.assertRaises(subprocess.CalledProcessError):
+            load.load_data(**self.args)
+        self.assertEqual(len(self.imports), 7)
+        self.assertFalse(self.receipts)
 
     def test_vector_records_preserve_ids_headers_and_float32_bytes(self):
         load.load_data(**self.args)
@@ -149,10 +277,30 @@ class LoadTests(unittest.TestCase):
                 self.assertNotIn("-u", command)
             else:
                 self.assertNotIn("-C", command)
+                self.assertNotIn("-v", command)
                 script = Path(command[command.index("-i") + 1])
-                variables = dict(value.split("=", 1) for value in command[command.index("-v") + 1:])
-                import re
-                self.assertEqual(set(re.findall(r"\$\((\w+)\)", script.read_text())), set(variables))
+                for name in re.findall(r"\$\((\w+)\)", script.read_text()):
+                    self.assertIn(name, call.kwargs["env"])
+
+    def test_native_script_variables_carry_spaced_and_quoted_names_without_parent_changes(self):
+        database = "O'Brien Vector Test"
+        inherited = {"EXPECTEDDATABASE": "stale", "SQLCMDPASSWORD": "test-only-placeholder"}
+        with patch.dict(load.os.environ, inherited):
+            parent = dict(load.os.environ)
+            load.load_data(**{**self.args, "database": database})
+            self.assertEqual(dict(load.os.environ), parent)
+        scripts = [call for call in self.run.call_args_list if "-i" in call.args[0]]
+        self.assertEqual(len(scripts), 9)
+        for call in scripts:
+            command, environment = call.args[0], call.kwargs["env"]
+            self.assertNotIn("-v", command)
+            self.assertEqual(command[command.index("-d") + 1], database)
+            self.assertNotIn("SQLCMDPASSWORD", environment)
+            if Path(command[command.index("-i") + 1]).name != "load-data.sql":
+                self.assertEqual([(name, value) for name, value in environment.items()
+                                  if name.upper() == "EXPECTEDDATABASE"],
+                                 [("ExpectedDatabase", "O''Brien Vector Test")])
+        self.assertEqual(self.receipts[0]["ExpectedDatabase"], "O''Brien Vector Test")
 
     def test_setup_guard_uses_database_names_before_creating_tables(self):
         script = (load.ROOT / "scripts/setup/create-table.sql").read_text(encoding="utf-8")
@@ -171,6 +319,37 @@ class LoadTests(unittest.TestCase):
             command = call.args[0]
             if "-S" in command:
                 self.assertIn("-u" if "in" in command else "-C", command)
+
+    def test_every_load_sqlcmd_requires_encryption_and_trusts_only_on_request(self):
+        paths = (("SQL login", "win32", {}),
+                 ("trusted connection", "win32", {"username": None, "trusted_connection": True}),
+                 ("WSL", "win32", {"wsl": "Ubuntu"}),
+                 ("managed identity", "linux", {"username": None, "managed_identity": True}))
+        for name, platform, options in paths:
+            for trust in (False, True):
+                with self.subTest(path=name, trust=trust), patch.object(load.sys, "platform", platform), \
+                        patch.object(load, "tool_path", side_effect=lambda path, wsl: str(Path(path).resolve())), \
+                        patch.object(auth, "managed_identity_token", return_value=b"fixture"):
+                    self.sqlcmd_banner = ("Version 18.6.0002.1 Linux" if "managed_identity" in options
+                                          else "Version: v1.10.0")
+                    self.imports, self.verifications = [], []
+                    self.run.reset_mock()
+                    load.load_data(**{**self.args, **options}, trust_server_certificate=trust)
+                    commands = [call.args[0] for call in self.run.call_args_list]
+                    scripts = [command for command in commands if "-i" in command]
+                    self.assertEqual([Path(command[command.index("-i") + 1]).name for command in scripts],
+                                     ["create-table.sql"] + ["load-data.sql"] * 7 + ["record-load.sql"])
+                    for command in scripts:
+                        self.assertEqual(command.count("-Nm"), 1)
+                        self.assertNotIn("-N", command)
+                        self.assertLess(command.index("-Nm"), command.index("-i"))
+                        self.assertEqual(command.count("-C"), int(trust))
+                        self.assertNotIn("-v", command)
+                    probes = [command for command in commands if command[-1] == "-?"]
+                    self.assertEqual(len(probes), 1)
+                    self.assertIn("-Nm", probes[0])
+                    self.assertNotIn("-S", probes[0])
+                    self.assertNotIn("-v", probes[0])
 
     def test_trusted_connection_uses_windows_authentication_without_passwords(self):
         load.load_data(**{**self.args, "username": None, "trusted_connection": True})
@@ -196,7 +375,7 @@ class LoadTests(unittest.TestCase):
                 patch.object(auth, "managed_identity_token", return_value=b"fixture") as token:
             load.load_data(**{**self.args, "username": None, "managed_identity": True})
         self.assertEqual(len(self.imports), 7)
-        self.assertEqual(token.call_count, 15)
+        self.assertEqual(token.call_count, 16)
         for call in self.run.call_args_list:
             command = call.args[0]
             if "-S" in command:
@@ -211,14 +390,15 @@ class LoadTests(unittest.TestCase):
                     self.assertEqual(call.kwargs["env"]["ExpectedDatabase"], "Vector Test")
                     self.assertEqual(call.kwargs["env"]["DocumentDimensions"], "3")
 
-    def test_managed_identity_script_variables_override_only_the_child_environment(self):
-        environment = {"DatasetSize": "inherited", "untouched": "value"}
-        with patch.object(load, "run_sql_tool") as run:
-            load.run_sql_script(["sqlcmd", "-S", "server"], "setup.sql", {"DatasetSize": "10M"},
-                                environment, managed_identity=True)
-        self.assertEqual(environment, {"DatasetSize": "inherited", "untouched": "value"})
-        run.assert_called_once_with(["sqlcmd", "-S", "server", "-i", "setup.sql"],
-                                    {"DatasetSize": "10M", "untouched": "value"}, True)
+    def test_native_script_variables_override_only_the_child_environment(self):
+        for managed_identity in (False, True):
+            environment = {"DATASETSIZE": "inherited", "untouched": "value"}
+            with self.subTest(managed_identity=managed_identity), patch.object(load, "run_sql_tool") as run:
+                load.run_sql_script(["sqlcmd", "-S", "server"], "setup.sql", {"DatasetSize": "10M"},
+                                    environment, managed_identity)
+                self.assertEqual(environment, {"DATASETSIZE": "inherited", "untouched": "value"})
+                run.assert_called_once_with(["sqlcmd", "-S", "server", "-i", "setup.sql"],
+                                            {"DatasetSize": "10M", "untouched": "value"}, managed_identity)
 
     def test_managed_identity_rejects_conflicting_auth_and_wsl_before_tools(self):
         for options in ({"username": "sql_user"}, {"trusted_connection": True}, {"wsl": "Ubuntu"}):
@@ -303,17 +483,20 @@ class LoadTests(unittest.TestCase):
                 self.assertFalse(self.output_dir.exists())
         self.assertEqual(len(self.run.call_args_list), 3)
 
-    def test_sqlcmd_rejecting_variable_probe_stops_before_staging(self):
-        def probe(command, **kwargs):
-            if command[-1] == "-?":
-                self.assertIn("-v", command)
-                self.assertNotIn("-S", command)
-                raise subprocess.CalledProcessError(1, command)
-            return self.run_tool(command, **kwargs)
-        self.run.side_effect = probe
-        with self.assertRaises(subprocess.CalledProcessError):
-            load.load_data(**self.args)
-        self.assertFalse(self.output_dir.exists())
+    def test_sqlcmd_rejecting_capability_probe_stops_before_staging(self):
+        for options in ({}, {"wsl": "Ubuntu"}):
+            def probe(command, **kwargs):
+                if command[-1] == "-?":
+                    self.assertIn("-Nm", command)
+                    self.assertNotIn("-v", command)
+                    self.assertNotIn("-S", command)
+                    raise subprocess.CalledProcessError(1, command)
+                return self.run_tool(command, **kwargs)
+            self.run.side_effect = probe
+            with self.subTest(options=options), patch.object(load.sys, "platform", "win32"), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                load.load_data(**self.args, **options)
+            self.assertFalse(self.output_dir.exists())
 
     def test_wsl_bcp_uses_linux_floor_even_from_windows(self):
         self.reported_version = "18.6.2.1"
@@ -321,11 +504,62 @@ class LoadTests(unittest.TestCase):
             load.load_data(**self.args, wsl="Ubuntu")
         self.assertFalse(self.output_dir.exists())
 
-    def test_unix_odbc_sqlcmd_cannot_supply_v_for_sql_login(self):
+    def test_wsl_sqlcmd_gets_script_variables_through_wslenv_without_v(self):
         self.sqlcmd_banner = "Version 18.6.0002.1 Linux"
-        with patch.object(load.sys, "platform", "linux"), self.assertRaisesRegex(ValueError, "sqlcmd -v"):
+        database = "O'Brien \"Vector\" Test"
+        inherited = {"EXPECTEDDATABASE": "stale", "SQLCMDPASSWORD": "test-only-placeholder", "YFCC_UNRELATED": "kept",
+                     "WSLENV": "EXPECTEDDATABASE/up:TERM:datasetsize/w:USERPROFILE/pu"}
+        wslenv = {
+            "create-table.sql": "TERM:USERPROFILE/pu:DatasetSize/u:DocumentDimensions/u:QueryDimensions/u:"
+                                "ExpectedDatabase/u",
+            "load-data.sql": "EXPECTEDDATABASE/up:TERM:datasetsize/w:USERPROFILE/pu:TableName/u:IdColumn/u:FirstId/u:"
+                             "EndId/u:ExpectedRows/u:TotalSourceRows/u:ExpectedTotal/u",
+            "record-load.sql": "TERM:USERPROFILE/pu:DatasetSize/u:ExpectedDatabase/u:BaseSha256/u:QueriesSha256/u:"
+                               "GroundTruthSha256/u",
+        }
+        prefix = ["wsl.exe", "--distribution", "Ubuntu", "--exec"]
+        for sqlcmd in (None, "/opt/tools=test/sql cmd"):
+            self.reset_attempt()
+            executable = sqlcmd or "/opt/mssql-tools18/bin/sqlcmd"
+            with self.subTest(sqlcmd=sqlcmd), patch.dict(load.os.environ, inherited), \
+                    patch.object(load.sys, "platform", "win32"), \
+                    patch.object(load, "tool_path", side_effect=lambda path, wsl: str(Path(path).resolve())):
+                parent = dict(load.os.environ)
+                load.load_data(**{**self.args, "database": database}, wsl="Ubuntu", sqlcmd=sqlcmd)
+                self.assertEqual(dict(load.os.environ), parent)
+                commands = [call.args[0] for call in self.run.call_args_list]
+                self.assertEqual([command for command in commands if command[-1] == "-?"],
+                                 [prefix + [executable, "-Nm", "-?"]])
+                bcp = [command for command in commands if "in" in command]
+                self.assertEqual(len(bcp), 7)
+                self.assertTrue(all(command[:5] == prefix + ["/opt/mssql-tools18/bin/bcp"] for command in bcp))
+                scripts = [call for call in self.run.call_args_list if "-i" in call.args[0]]
+                self.assertEqual([Path(call.args[0][call.args[0].index("-i") + 1]).name for call in scripts],
+                                 ["create-table.sql"] + ["load-data.sql"] * 7 + ["record-load.sql"])
+                for call in scripts:
+                    command, environment = call.args[0], call.kwargs["env"]
+                    script = Path(command[command.index("-i") + 1])
+                    names = set(re.findall(r"\$\((\w+)\)", script.read_text()))
+                    self.assertEqual(command[:11], prefix + [executable, "-S", "localhost,1433", "-d", database,
+                                                             "-U", "benchmark_user"])
+                    self.assertEqual(command.count("-Nm"), 1)
+                    self.assertNotIn("-v", command)
+                    self.assertNotIn("-C", command)
+                    self.assertEqual(environment["WSLENV"], wslenv[script.name])
+                    self.assertEqual({name for name in environment if name.upper() in {n.upper() for n in names}},
+                                     names)
+                    self.assertNotIn("SQLCMDPASSWORD", environment)
+                    self.assertEqual(environment["YFCC_UNRELATED"], "kept")
+                    if script.name != "load-data.sql":
+                        self.assertEqual(environment["ExpectedDatabase"], "O''Brien \"Vector\" Test")
+                self.assertEqual(len(self.receipts), 1)
+                self.assertEqual(self.receipts[0]["ExpectedDatabase"], "O''Brien \"Vector\" Test")
+
+    def test_native_linux_odbc_sqlcmd_uses_environment(self):
+        self.sqlcmd_banner = "Version 18.6.0002.1 Linux"
+        with patch.object(load.sys, "platform", "linux"):
             load.load_data(**self.args)
-        self.assertFalse(self.output_dir.exists())
+        self.assertEqual(len(self.receipts), 1)
 
     def test_sql_target_or_schema_failure_happens_before_conversion(self):
         self.fail_setup = True
@@ -343,6 +577,7 @@ class LoadTests(unittest.TestCase):
             load.load_data(**self.args)
         self.assertEqual(len(self.imports), 1)
         self.assertEqual([path.name for path in self.output_dir.iterdir()], ["documents-0000000002.bcp.part"])
+        self.assertFalse(self.receipts)
 
     def test_duplicate_gt_neighbor_fails_before_setup_or_staging(self):
         path = self.dataset / "groundtruth.bin"
@@ -368,6 +603,30 @@ class LoadTests(unittest.TestCase):
                 self.run.assert_not_called()
                 self.assertFalse(self.output_dir.exists())
 
+    def test_hashed_gt_distance_decrease_fails_before_tools_but_ties_and_query_resets_load(self):
+        path = self.dataset / "groundtruth.bin"
+        # Query 1 ties at rank 2; query 2 restarts below query 1's last distance.
+        self.mutate("groundtruth.bin", 8 + 6 * 4, "<6f", 0.125, 2.5, 4.0, 4.0, 1.0, 8.0)
+        write_manifest(self.dataset)
+        load.load_data(**self.args)
+        payload = b"".join(payload for name, payload in self.imports if name.endswith("_groundtruth"))
+        self.assertEqual(list(struct.iter_unpack("<iiif", payload)), [
+            (0, 1, 2, 0.125), (0, 2, 0, 2.5), (1, 1, 1, 4.0), (1, 2, 2, 4.0),
+            (2, 1, 4, 1.0), (2, 2, 3, 8.0),
+        ])
+
+        self.reset_attempt()
+        self.mutate("groundtruth.bin", 8 + 10 * 4, "<2f", 8.0, 1.0)
+        write_manifest(self.dataset)
+        unsorted = path.read_bytes()
+        self.assertEqual(load.read_manifest(self.dataset, "10M")["files"]["groundtruth.bin"]["sha256"],
+                         hashlib.sha256(unsorted).hexdigest())
+        with self.assertRaisesRegex(ValueError, r"query 2, rank 2: distance 1\.0 is below rank 1's 8\.0"):
+            load.load_data(**self.args)
+        self.run.assert_not_called()
+        self.assertFalse(self.output_dir.exists())
+        self.assertEqual(path.read_bytes(), unsorted)
+
     def test_setup_failure_allows_corrected_attempt_with_empty_staging(self):
         self.fail_setup = True
         with self.assertRaises(subprocess.CalledProcessError):
@@ -392,6 +651,7 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(len(self.verifications), 1)
         self.assertEqual(sorted(path.name for path in self.output_dir.iterdir()),
                          ["documents-0000000002.bcp", "documents-0000000002.errors.txt"])
+        self.assertFalse(self.receipts)
 
     def test_zero_exit_with_rejected_rows_retains_chunk_and_error_file(self):
         self.reject_import = 1
@@ -399,6 +659,7 @@ class LoadTests(unittest.TestCase):
             load.load_data(**self.args)
         self.assertEqual(len(self.imports), 1)
         self.assertFalse(self.verifications)
+        self.assertFalse(self.receipts)
         self.assertTrue((self.output_dir / "documents-0000000000.bcp").exists())
         self.assertEqual((self.output_dir / "documents-0000000000.errors.txt").read_bytes(), b"rejected row")
 
@@ -492,10 +753,10 @@ class ChunkEncodingTests(unittest.TestCase):
             with self.subTest(neighbors=neighbors), self.assertRaises(ValueError):
                 load.write_groundtruth_chunk(io.BytesIO(struct.pack("<2i", *neighbors)),
                                              io.BytesIO(struct.pack("<2f", 0, 1)), io.BytesIO(), 0, 1, 2, 3)
-        for value in (float("nan"), float("inf"), -1.0):
-            with self.subTest(value=value), self.assertRaises(ValueError):
+        for distances in ((0, float("nan")), (0, float("inf")), (0, -1.0), (1.0, 0.5)):
+            with self.subTest(distances=distances), self.assertRaises(ValueError):
                 load.write_groundtruth_chunk(io.BytesIO(struct.pack("<2i", 0, 1)),
-                                             io.BytesIO(struct.pack("<2f", 0, value)), io.BytesIO(), 0, 1, 2, 3)
+                                             io.BytesIO(struct.pack("<2f", *distances)), io.BytesIO(), 0, 1, 2, 3)
 
     def test_published_1m_out_of_range_neighbor_is_not_silently_remapped(self):
         neighbors = io.BytesIO(struct.pack("<2i", 8572694, 7797918))

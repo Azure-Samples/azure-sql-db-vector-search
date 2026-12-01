@@ -17,6 +17,28 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import search
 import benchmark
+import download
+import load
+
+
+DIGESTS = {"base.bin": "ab" * 32, "queries.bin": "cd" * 32, "groundtruth.bin": "ef" * 32}
+
+
+def valid_manifest():
+    urls = download.get_yfcc_urls("10M")
+    shapes = {"base.bin": (10_000_000, 1280, 4), "queries.bin": (100_000, 1280, 4), "groundtruth.bin": (100_000, 100, 8)}
+    files = {}
+    for name, role in load.SOURCE_FILES:
+        rows, width, item_bytes = shapes[name]
+        files[name] = dict(url=urls[role], bytes=8 + rows * width * item_bytes, sha256=DIGESTS[name],
+                           rows=rows, width=width)
+    return download.build_manifest("10M", files)
+
+
+def receipt(**changes):
+    return {"receipt_version": 1, "dataset": "yfcc-images-10M", "base_sha256": DIGESTS["base.bin"],
+            "queries_sha256": DIGESTS["queries.bin"], "groundtruth_sha256": DIGESTS["groundtruth.bin"],
+            "loaded_utc": "2026-12-01T10:00:00", "tables_match": 1, **changes}
 
 
 class EvidenceTests(unittest.TestCase):
@@ -357,8 +379,7 @@ class RunnerTests(unittest.TestCase):
         root = Path(self.temporary.name).resolve()
         dataset = root / "yfcc-images-10M"
         dataset.mkdir()
-        self.manifest = dict(dataset="yfcc-images-10M", document_count=10000000, dimensions=1280,
-                             metric="euclidean", vector_dtype="float32", ground_truth_k=100, query_count=100000)
+        self.manifest = valid_manifest()
         self.manifest_path = dataset / "manifest.json"
         self.manifest_path.write_text(json.dumps(self.manifest))
         self.args = SimpleNamespace(size="10M", server="localhost,1433", database="Vector Test",
@@ -445,18 +466,78 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(json.loads((self.args.output_dir / "result.json").read_text())["status"], "failed")
 
     def test_existing_output_or_manifest_mismatch_does_not_connect(self):
+        text = json.dumps(self.manifest, indent=2)
+        files = self.manifest["files"]
+        unverified = {name: {key: value for key, value in entry.items() if key != "sha256"}
+                      for name, entry in files.items()}
         with patch.object(search, "connect") as connect:
             for field, value in (("metric", "cosine"), ("dimensions", 3), ("document_count", 50000),
-                                 ("ground_truth_k", 5), ("query_count", 1)):
-                with self.subTest(field=field):
+                                 ("ground_truth_k", 5), ("query_count", 1), ("files", unverified),
+                                 ("files", {**files, "base.bin": {**files["base.bin"], "sha256": "AB" * 32}}),
+                                 ("version", True), ("note", "copied")):
+                with self.subTest(field=field, value=value):
                     self.manifest_path.write_text(json.dumps({**self.manifest, field: value}))
                     with self.assertRaises(ValueError):
                         search.run_search(self.args)
+            for name, content in (("duplicate key", text.replace('"version": 1,', '"version": 1, "version": 1,', 1)),
+                                  ("missing", None)):
+                with self.subTest(name):
+                    if content is None:
+                        self.manifest_path.unlink()
+                    else:
+                        self.manifest_path.write_text(content)
+                    with self.assertRaisesRegex(ValueError, "manifest"):
+                        search.run_search(self.args)
+            self.assertFalse(self.args.output_dir.exists())
             self.manifest_path.write_text(json.dumps(self.manifest))
             self.args.output_dir.mkdir()
             with self.assertRaises(FileExistsError):
                 search.run_search(self.args)
             connect.assert_not_called()
+
+    def observed_target(self, **changes):
+        return dict(session_id=51, database_name=self.args.database, engine_version=self.args.expected_engine_version,
+                    engine_edition=16, service_objective=None, service_edition=None, **changes)
+
+    def test_missing_mismatched_or_malformed_receipt_stops_before_other_checks_or_export(self):
+        cases = {"missing": [], "duplicate": [receipt(), receipt()],
+                 "base digest": [receipt(base_sha256=DIGESTS["queries.bin"])],
+                 "queries digest": [receipt(queries_sha256="00" * 32)],
+                 "groundtruth digest": [receipt(groundtruth_sha256="00" * 32)],
+                 "uppercase digest": [receipt(base_sha256=DIGESTS["base.bin"].upper())],
+                 "wrong dataset": [receipt(dataset="yfcc-images-100M")],
+                 "replaced tables": [receipt(tables_match=0)],
+                 "boolean table match": [receipt(tables_match=True)],
+                 "other version": [receipt(receipt_version=2)],
+                 "extra column": [receipt(status="partial")],
+                 "missing column": [{key: value for key, value in receipt().items() if key != "queries_sha256"}],
+                 "missing timestamp": [receipt(loaded_utc=None)]}
+        self.args.output_dir.mkdir()
+        for name, rows in cases.items():
+            with self.subTest(name):
+                directory = self.args.output_dir / name.replace(" ", "-")
+                directory.mkdir()
+                with patch.object(search, "execute_and_consume",
+                                  side_effect=[[[self.observed_target()]], [rows]]) as sql, \
+                        self.assertRaisesRegex(ValueError, "verified-load receipt"):
+                    search.preflight(object(), self.args, directory, self.manifest)
+                self.assertEqual(sql.call_count, 2)
+                self.assertIn("OBJECT_ID(N'dbo.yfcc_10M_load_receipt', N'U') IS NULL", sql.call_args_list[1].args[1])
+                self.assertEqual(json.loads((directory / "load-receipt-observed.json").read_text()), rows)
+                self.assertFalse((directory / "manifest.json").exists())
+
+    def test_receipt_failure_stops_search_before_warmup(self):
+        connection = MagicMock()
+        with patch.object(search, "connect", return_value=connection), \
+                patch.object(search, "execute_and_consume",
+                             side_effect=[[[self.observed_target()]], [[receipt(tables_match=0)]]]), \
+                patch.object(search, "run_repetition") as run, redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "verified-load receipt"):
+            search.run_search(self.args)
+        run.assert_not_called()
+        connection.close.assert_called_once()
+        self.assertEqual(json.loads((self.args.output_dir / "result.json").read_text())["status"], "failed")
+        self.assertFalse((self.args.output_dir / "manifest.json").exists())
 
     def test_removed_1m_is_rejected_before_manifest_or_connection(self):
         with patch.object(search, "connect") as connect, patch.object(Path, "read_text") as read:
@@ -476,7 +557,7 @@ class RunnerTests(unittest.TestCase):
         target = dict(session_id=51, database_name="Vector Test", engine_version="18.0.999.0")
         with patch.object(search, "execute_and_consume", return_value=[[target]]) as execute:
             with self.assertRaisesRegex(ValueError, "target"):
-                search.preflight(object(), self.args, self.args.output_dir)
+                search.preflight(object(), self.args, self.args.output_dir, self.manifest)
         self.assertEqual(execute.call_count, 1)
         self.assertEqual(json.loads((self.args.output_dir / "target-observed.json").read_text()), target)
 
@@ -491,10 +572,13 @@ class RunnerTests(unittest.TestCase):
         columns = [{"object_name": event, "name": name, "description": description}
                    for event in search.EVENT_NAMES for name, description in
                    (("statement", ""), ("duration", "Time in microseconds"))]
-        with patch.object(search, "execute_and_consume", side_effect=[[[target]], [permissions], [objects], [columns], [[]]]) as sql:
-            observed, _ = search.preflight(object(), self.args, self.args.output_dir)
+        with patch.object(search, "execute_and_consume",
+                          side_effect=[[[target]], [[receipt()]], [permissions], [objects], [columns], [[]]]) as sql:
+            observed, _ = search.preflight(object(), self.args, self.args.output_dir, self.manifest)
         self.assertIn("DATABASEPROPERTYEX(DB_NAME(), 'ServiceObjective')", sql.call_args_list[0].args[1])
         self.assertTrue(observed["requires_page_server_reads"])
+        self.assertEqual(observed["verified_load_receipt"], receipt())
+        self.assertEqual(json.loads((self.args.output_dir / "manifest.json").read_text()), self.manifest)
         self.assertEqual(json.loads((self.args.output_dir / "target-observed.json").read_text())["service_objective"],
                          "HS_Gen5_32")
 

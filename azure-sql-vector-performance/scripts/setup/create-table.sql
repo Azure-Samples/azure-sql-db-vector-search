@@ -13,6 +13,7 @@ SELECT @@VERSION AS server_build, @@SERVERNAME AS server_name,
 IF OBJECT_ID(N'dbo.yfcc_$(DatasetSize)_documents') IS NOT NULL
    OR OBJECT_ID(N'dbo.yfcc_$(DatasetSize)_queries') IS NOT NULL
    OR OBJECT_ID(N'dbo.yfcc_$(DatasetSize)_groundtruth') IS NOT NULL
+   OR OBJECT_ID(N'dbo.yfcc_$(DatasetSize)_load_receipt') IS NOT NULL
     THROW 50001, 'Destination objects already exist. No drop, truncate, or resume is performed.', 1;
 
 BEGIN TRANSACTION;

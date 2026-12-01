@@ -65,7 +65,6 @@ def run_sql_tool(command, environment, managed_identity=False):
         with token_path.open("xb") as output:
             os.chmod(token_path, 0o600)
             output.write(managed_identity_token())
-        # Keep authentication switches before sqlcmd's variable-length -v arguments.
         index = command.index("-S")
         authenticated = command[:index] + ["-G", "-P", str(token_path)] + command[index:]
         return subprocess.run(authenticated, check=True, env=environment)

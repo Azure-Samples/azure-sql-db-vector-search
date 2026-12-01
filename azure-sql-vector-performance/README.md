@@ -84,7 +84,8 @@ Original framework-generated result files, copied byte-for-byte from the VM:
   [settings](results/hyperscale-10m-20261117/search/settings.json),
   [target](results/hyperscale-10m-20261117/search/target.json),
   [population checks](results/hyperscale-10m-20261117/search/population.json), and
-  [dataset manifest](results/hyperscale-10m-20261117/search/manifest.json)
+  [dataset manifest](results/hyperscale-10m-20261117/search/manifest.json). That
+  run predates load receipts; its manifest does not attest which bytes were loaded.
 - Each `search/repetition-NN` folder contains the original `result.json`,
   `queries.csv`, `queries.json`, and `event-counters.json`. Together these
   preserve all 10,000 measured per-query records.
@@ -134,8 +135,25 @@ Windows-to-WSL result.
   and [sqlcmd](https://learn.microsoft.com/en-us/sql/tools/sqlcmd/sqlcmd-download-install).
   For `-n -z0`, the loader requires BCP **18.6.1.1+ on Windows** or **18.7.1.1+
   for Unix tools (including WSL)**. The loader checks the numeric version, not
-  the wording of the help page. SQL-login and Windows-auth loads need sqlcmd
-  with `-v` script variables; Unix ODBC sqlcmd does not implement that switch.
+  the wording of the help page. The loader never passes sqlcmd script variables
+  with `-v`: ODBC sqlcmd's `-v` parser rejects values with spaces, such as
+  `ExpectedDatabase=Vector Test`, before login, and Unix ODBC sqlcmd does not
+  implement `-v`. Each sqlcmd child process receives them in its own environment
+  instead. With `--wsl`, that child-only environment also lists each loader
+  variable as `Name/u` in `WSLENV`, so `wsl.exe` copies the literal value into
+  Linux under its exact name. Unrelated `WSLENV` entries are kept, and the
+  `wsl.exe --distribution DISTRO --exec TOOL ...` command is unchanged, with no
+  shell. Neither sqlcmd (Go) nor `--sqlcmd` is required; the default is
+  `/opt/mssql-tools18/bin/sqlcmd` (ODBC). These values are the nonsecret load
+  fields only; credentials are never passed this way. The parent environment is
+  unchanged, and `-d` still receives the database name as its own argument.
+  Every loader sqlcmd call passes `-Nm` rather than relying on client defaults,
+  so it requires an encrypted session and validates the server certificate
+  unless `--trust-server-certificate` adds `-C`. Use a sqlcmd that accepts
+  `-N[s|m|o]`. Before staging, the loader only checks that sqlcmd's parser
+  accepts `-Nm -?`, without a server or SQL. That is not a live compatibility
+  check: login, TLS, and script-variable resolution are proven only when the
+  setup script runs, and it checks the target database before creating tables.
 - Prepare a dedicated user database supporting `VECTOR(1280)`, DiskANN,
   `TOP ... WITH APPROXIMATE`, and `FORCE_ANN_ONLY`. Enable any required preview
   features yourself; the scripts do not change server or database settings.
@@ -260,15 +278,59 @@ the demonstrated full workflow; 100M has not been validated end to end here.
 Downloads go to `data/yfcc-images-SIZE` beside the scripts. Use the same
 `--data-dir` parent across stages when choosing another location. Each dataset
 contains `base.bin`, `queries.bin`, `groundtruth.bin`, and a manifest with source
-URLs, shapes, byte counts, and local SHA-256 hashes. These are integrity records,
-not publisher checksums or proof of exact nearest neighbors.
+URLs, shapes, byte counts, and the SHA-256 of each complete local file as
+downloaded. These are integrity records, not publisher checksums or proof of
+exact nearest neighbors. Load and search accept only the downloader's exact
+manifest structure for the requested size; missing or extra fields, other URLs,
+non-integer values, or digests other than 64 lowercase hex characters are
+rejected. There is no fallback without a manifest.
 
 Downloads are sequential. Completed files are skipped without rehashing, and
 interrupted `.part` files restart from the beginning. There is no automatic retry
-or byte-level resume. Before any SQL/tool calls or staging output, loading checks
-source shapes and scans all GT IDs, distances, and duplicate neighbors. GT values
-are checked again during conversion; non-finite vectors are rejected per chunk.
-These checks preserve source files and do not establish exact nearest neighbors.
+or byte-level resume. Before any SQL/tool calls or staging output, loading
+validates the manifest, checks source shapes, and reads `groundtruth.bin` once
+sequentially to scan all GT IDs and duplicate neighbors, require finite,
+nonnegative distances that never decrease from one rank to the next within a
+query (ties keep their ranks), and compare its SHA-256 with the manifest.
+Unsorted GT is rejected, never sorted or rewritten. GT values are checked again
+during conversion; non-finite vectors are rejected per chunk. These checks
+preserve source files and do not establish exact nearest neighbors.
+
+### Source Fingerprints And Load Receipts
+
+The converter hashes exactly the bytes it reads rather than trusting an earlier
+pass. It reads `base.bin` and `queries.bin` once each, from offset 0 including
+the header through end of file; a file's final chunk is imported only if that
+stream's SHA-256 equals the manifest and no bytes follow. Ground truth is
+converted from two streams: the header plus neighbor-ID block, and the distance
+block. The sequential pre-SQL pass records the SHA-256 of each section in the
+same read whose whole-file digest matched the manifest. The two conversion
+streams must reproduce both section digests and reach end of file before the
+final GT chunk is imported. A file changed, truncated, or extended after
+validation therefore stops the load. The base file is still read only once, and
+search never rereads datasets.
+
+Only after every chunk import, rejected-row check, chunk and final row count, and
+all three fingerprints succeed does the loader run
+[scripts/setup/record-load.sql](scripts/setup/record-load.sql). It creates
+`dbo.yfcc_SIZE_load_receipt` with one row: the dataset, the three manifest
+SHA-256 values, the object IDs of the three loaded tables, and the UTC time. A
+mismatch, partial import, or other failure records no receipt. Earlier committed
+chunks remain for inspection, and setup refuses existing tables or receipts.
+
+Search requires exactly one receipt row whose version, dataset, and three digests
+equal the requested manifest and whose object IDs are the current tables. A
+missing, malformed, mismatched, or other-dataset receipt stops search before
+XEvent and population checks, warm-up, or measurement. Search saves the observed
+receipt as `load-receipt-observed.json` and exports `manifest.json` only after the
+match. Databases loaded without a receipt, including those loaded by earlier
+versions of this sample, are refused; reload into an empty database. There is no
+bypass.
+
+A receipt attests the loader's inputs: the converted and loaded bytes were exactly
+the manifest's files, and row counts were verified at load time. It is not an
+ongoing audit of database contents. Later row changes in the same tables are not
+detected, and the digests are not publisher checksums.
 
 `--chunk-rows` defaults to 100,000 source rows per temporary file. Independently,
 `--batch-size` defaults to 10,000 imported rows per BCP transaction. A default
@@ -343,7 +405,8 @@ results are retained, and absence of fallback is not independently verified.
 ## Results And Recovery
 
 Build saves `request.json`, a CREATE completion checkpoint, and final JSON/CSV
-results. Search saves settings, SQL, raw rows, XEvent evidence, and summaries.
+results. Search saves settings, the observed load receipt, the receipt-matched
+manifest, SQL, raw rows, XEvent evidence, and summaries.
 Each validated measured pass writes `queries.csv` with run/repetition/query IDs,
 returned and matched counts, GT count, latency in microseconds and milliseconds,
 recall, read counters, and hot status. Recall is a 0-1 fraction; unavailable
@@ -353,15 +416,24 @@ original Hyperscale build and per-query CSVs linked above.
 
 Existing outputs are never overwritten. Loading does not drop or truncate tables.
 An existing empty staging directory is allowed, but setup still refuses existing
-destination tables. Nonempty staging requires inspection before another attempt.
+destination tables or load receipts. Nonempty staging requires inspection before another attempt.
 Build replacement requires `--replace-existing` and confirmation of the exact
 index name. By default the runner prompts; for unattended runs use both
 `--replace-existing --confirm-index-name NAME`, where `NAME` matches `--index-name`
-exactly, including case. The confirmation alone never authorizes a drop. Both
-paths recheck the index identity immediately before dropping it; neither can
-replace a non-vector index. Search never replaces indexes. Failed chunks and available evidence
+exactly, including case. The confirmation alone never authorizes a drop. Only
+after authorization, never while waiting for input, both paths open one short
+explicit transaction: a one-row read with `TABLOCKX, HOLDLOCK` takes and holds
+an exclusive table lock, the table and index identity and vector type are
+reread under that lock, the index is dropped, and the transaction commits before
+the separately timed CREATE. The held lock conflicts with the locks index and
+table DDL require, so other sessions cannot substitute an index between the
+reread and DROP; it also briefly blocks other readers and writers of the table.
+Lock waits are bounded by the session's 10-second `LOCK_TIMEOUT`. Any change,
+unconfirmed lock, or error rolls back and stops without CREATE or retry; a failed
+COMMIT leaves the outcome for inspection. Neither path can replace a non-vector
+index. Search never replaces indexes. Failed chunks and available evidence
 remain for inspection. Earlier BCP transactions may have committed, so never
-replay a failed load blindly. No automatic rollback or resume is performed.
+replay a failed load blindly. No automatic load rollback or resume is performed.
 
 CREATE completion, successful postchecks, and successful export are distinct.
 After an export failure, inspect all retained records rather than trusting one
@@ -398,5 +470,8 @@ python -m unittest discover -s tests -v
 
 Tests use local HTTP fixtures and mocked SQL calls. The live loader test is
 opt-in through `MSSQL_VECTOR_LIVE_TEST=1` and requires a dedicated empty database;
-review [tests/test_live_load.py](tests/test_live_load.py) before enabling it.
+it also reads the load receipt with search's query through ODBC Driver 18.
+Review [tests/test_live_load.py](tests/test_live_load.py) before enabling it.
 Offline tests do not replace live validation on the intended server and clients.
+Mocked build tests model, but cannot prove, the engine locking that protects
+index replacement.

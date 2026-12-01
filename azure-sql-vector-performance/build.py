@@ -109,6 +109,26 @@ def read_index(connection, table, index_name):
     """, (table, index_name))[0][0]
 
 
+def drop_confirmed_index(connection, table, index, index_name, expected):
+    # The held exclusive table lock conflicts with the Sch-M and S locks that index or table DDL
+    # needs, so other sessions cannot change what the locked reread saw before this DROP commits.
+    try:
+        locked = execute_and_consume(connection, "BEGIN TRANSACTION; SELECT TOP (1) @@TRANCOUNT AS transaction_count, "
+                                                 f"id AS locked_id FROM {table} WITH (TABLOCKX, HOLDLOCK);")
+        if len(locked) != 1 or len(locked[0]) != 1 or locked[0][0]["transaction_count"] != 1:
+            raise RuntimeError("The table lock or transaction could not be confirmed; nothing was dropped.")
+        if read_index(connection, table, index_name) != expected:
+            raise ValueError("Index state changed during confirmation; nothing was dropped.")
+        execute_and_consume(connection, f"DROP INDEX {index} ON {table};")
+        execute_and_consume(connection, "COMMIT TRANSACTION;")
+    except BaseException:
+        try:
+            execute_and_consume(connection, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;")
+        except Exception:
+            pass
+        raise
+
+
 def save_result(path, result):
     with path.open("x", encoding="utf-8") as output:
         json.dump(result, output, indent=2, allow_nan=False)
@@ -244,10 +264,8 @@ def build_index(size, server, database, output_dir, maxdop, expected_engine_vers
                 f"Drop only [{index_name}] on {table} before timing? Type the index name to confirm: ")
             if answer != index_name:
                 raise ValueError("Existing index left unchanged; replacement was not authorized.")
-            if read_index(connection, table, index_name) != existing:
-                raise ValueError("Index state changed during confirmation; nothing was dropped.")
             phase = "drop"
-            execute_and_consume(connection, f"DROP INDEX {index} ON {table};")
+            drop_confirmed_index(connection, table, index, index_name, existing)
 
         phase = "create"
         save_result(directory / "validated-target.json", result)

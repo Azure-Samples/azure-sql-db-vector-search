@@ -37,11 +37,17 @@ class BuildTests(unittest.TestCase):
         self.create_count = 0
         self.changed_index = False
         self.index_reads = 0
+        self.transaction = False
+        self.outsider = None
+        self.failures = {}
+        self.lock_rows = [dict(transaction_count=1, locked_id=0)]
+        self.dropped = []
         self.calls = []
         self.events = []
         self.cursors = []
         self.connection = Mock()
         self.connection.cursor.side_effect = self.make_cursor
+        self.connection.close.side_effect = self.roll_back_open_transaction
         self.driver = Mock()
         import pyodbc
         self.driver.Error = pyodbc.Error
@@ -57,6 +63,31 @@ class BuildTests(unittest.TestCase):
         self.events.append("connect")
         return self.connection
 
+    def roll_back_open_transaction(self):
+        if self.transaction:
+            self.dropped.clear()
+        self.transaction = False
+
+    def fail_if_requested(self, label):
+        if label in self.failures:
+            self.events.append(f"{label}_failed")
+            raise self.failures[label]
+
+    def attempt_outside_ddl(self):
+        # Another uncooperative session commits index DDL unless this session holds the table lock.
+        replacement = self.outsider[1]
+        self.outsider = None
+        if self.transaction:
+            self.events.append("outsider_blocked")
+        else:
+            self.existing = replacement
+            self.events.append("outsider_ddl")
+
+    def confirm_without_lock(self, prompt):
+        self.assertFalse(self.transaction, "a lock was held while awaiting human input")
+        self.assertNotIn("lock", self.events)
+        return "yfcc_vector_index"
+
     def make_cursor(self):
         cursor = Mock()
         cursor.description = None
@@ -67,6 +98,8 @@ class BuildTests(unittest.TestCase):
 
     def run_sql(self, cursor, sql, parameters):
         self.calls.append((sql, parameters))
+        if self.outsider and sql.startswith(self.outsider[0]):
+            self.attempt_outside_ddl()
         rows = []
         if sql.startswith("SET NOCOUNT"):
             label = "session"
@@ -88,9 +121,26 @@ class BuildTests(unittest.TestCase):
                 rows[0]["index_id"] = 99
             if self.create_count and self.create_error is None:
                 self.assertTrue((self.directory / "create-result.json").exists())
+        elif sql.startswith("BEGIN TRANSACTION;"):
+            label = "lock"
+            self.fail_if_requested(label)
+            self.assertFalse(self.transaction)
+            self.transaction, rows = True, self.lock_rows
         elif sql.startswith("DROP INDEX"):
             label = "drop"
+            self.fail_if_requested(label)
+            self.dropped.append(self.existing.copy())
+        elif sql == "COMMIT TRANSACTION;":
+            label = "commit"
+            self.fail_if_requested(label)
+            self.assertTrue(self.transaction)
+            self.transaction = False
+        elif sql == "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;":
+            label = "rollback"
+            self.fail_if_requested(label)
+            self.roll_back_open_transaction()
         elif sql.startswith("DECLARE @started"):
+            self.assertFalse(self.transaction, "timed CREATE ran inside the drop transaction")
             self.create_count += 1
             label, rows = "create", [self.timing] if self.timing is not None else []
             if self.create_error:
@@ -259,15 +309,81 @@ class BuildTests(unittest.TestCase):
         with patch("builtins.input", return_value="no"), self.assertRaises(ValueError):
             build.build_index(**self.args, replace_existing=True)
         self.assertNotIn("drop", self.events)
+        self.assertNotIn("lock", self.events)
 
     def test_approved_drop_is_before_the_single_timed_create(self):
         self.existing = self.created.copy()
-        with patch("builtins.input", return_value="yfcc_vector_index"):
+        with patch("builtins.input", side_effect=self.confirm_without_lock):
             build.build_index(**self.args, replace_existing=True)
-        self.assertLess(self.events.index("drop"), self.events.index("create"))
+        self.assertEqual(self.events[self.events.index("metadata"):], [
+            "metadata", "index", "lock", "index", "drop", "commit", "create", "index", "population"])
         self.assertEqual(self.create_count, 1)
+        self.assertEqual(self.dropped, [self.created])
+        self.assertFalse(self.transaction)
         drops = [sql for sql, params in self.calls if sql.startswith("DROP INDEX")]
         self.assertEqual(drops, ["DROP INDEX [yfcc_vector_index] ON [dbo].[yfcc_10M_documents];"])
+        locks = [sql for sql, params in self.calls if sql.startswith("BEGIN TRANSACTION;")]
+        self.assertEqual(locks, ["BEGIN TRANSACTION; SELECT TOP (1) @@TRANCOUNT AS transaction_count, "
+                                 "id AS locked_id FROM [dbo].[yfcc_10M_documents] WITH (TABLOCKX, HOLDLOCK);"])
+        self.assertIn("SET XACT_ABORT ON", self.calls[0][0])
+        self.assertIn("SET LOCK_TIMEOUT 10000", self.calls[0][0])
+
+    def test_held_table_lock_blocks_external_substitution_after_reread(self):
+        self.existing = self.created.copy()
+        nonvector = dict(self.created, index_id=7, vector_index_type=None, distance_metric=None)
+        self.outsider = ("DROP INDEX", nonvector)
+        with patch("builtins.input", side_effect=self.confirm_without_lock):
+            result = build.build_index(**self.args, replace_existing=True)
+        self.assertEqual(self.dropped, [self.created], "an externally substituted index was dropped")
+        self.assertEqual(self.events[self.events.index("lock"):self.events.index("create")],
+                         ["lock", "index", "outsider_blocked", "drop", "commit"])
+        self.assertEqual(result["status"], "succeeded")
+
+    def test_identity_change_before_lock_rolls_back_without_drop_or_create(self):
+        for number, change in enumerate(({"index_id": 7}, {"object_id": 43},
+                                         {"vector_index_type": None, "distance_metric": None})):
+            with self.subTest(change=change):
+                self.existing = self.created.copy()
+                self.outsider = ("BEGIN TRANSACTION;", dict(self.created, **change))
+                self.events.clear()
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    build.build_index(**{**self.args, "output_dir": self.directory / str(number)},
+                                      replace_existing=True, confirm_index_name="yfcc_vector_index")
+                self.assertEqual(self.events[self.events.index("metadata"):],
+                                 ["metadata", "index", "outsider_ddl", "lock", "index", "rollback"])
+                self.assertEqual(self.dropped, [])
+                self.assertFalse(self.transaction)
+        self.assertEqual(self.create_count, 0)
+
+    def test_unconfirmed_lock_or_failed_drop_rolls_back_without_create(self):
+        error = RuntimeError("lock request time out period exceeded")
+        cases = {"lock-timeout": dict(failures={"lock": error}),
+                 "optimized-away-read": dict(lock_rows=[]),
+                 "nested-transaction": dict(lock_rows=[dict(transaction_count=2, locked_id=0)]),
+                 "drop": dict(failures={"drop": error}),
+                 "commit": dict(failures={"commit": error}),
+                 "rollback-also-fails": dict(failures={"drop": error, "rollback": OSError("rollback failed")})}
+        for name, state in cases.items():
+            with self.subTest(name):
+                self.existing = self.created.copy()
+                self.failures, self.lock_rows = {}, [dict(transaction_count=1, locked_id=0)]
+                for attribute, value in state.items():
+                    setattr(self, attribute, value)
+                self.events.clear()
+                with self.assertRaises(RuntimeError) as caught:
+                    build.build_index(**{**self.args, "output_dir": self.directory / name},
+                                      replace_existing=True, confirm_index_name="yfcc_vector_index")
+                if "failures" in state:
+                    self.assertIs(caught.exception, error)
+                else:
+                    self.assertRegex(str(caught.exception), "could not be confirmed")
+                    self.assertEqual(self.events.count("index"), 1)
+                self.assertIn(self.events[-1], ("rollback", "rollback_failed"))
+                self.assertEqual(self.dropped, [])
+                self.assertFalse(self.transaction)
+                result = json.loads((self.directory / name / "result.json").read_text())
+                self.assertEqual((result["status"], result["error_phase"]), ("failed", "drop"))
+        self.assertEqual(self.create_count, 0)
 
     def test_changed_index_during_confirmation_is_not_dropped(self):
         self.existing = self.created.copy()
@@ -275,6 +391,8 @@ class BuildTests(unittest.TestCase):
         with patch("builtins.input", return_value="yfcc_vector_index"), self.assertRaisesRegex(ValueError, "changed"):
             build.build_index(**self.args, replace_existing=True)
         self.assertNotIn("drop", self.events)
+        self.assertEqual(self.events[-3:], ["lock", "index", "rollback"])
+        self.assertEqual(self.create_count, 0)
 
     def test_cli_can_replace_exact_named_index_without_prompt(self):
         self.existing = self.created.copy()
@@ -310,6 +428,7 @@ class BuildTests(unittest.TestCase):
             build.build_index(**self.args, replace_existing=True)
         prompt.assert_not_called()
         self.assertNotIn("drop", self.events)
+        self.assertNotIn("lock", self.events)
 
     def test_failed_create_has_no_success_duration_and_is_not_retried(self):
         self.timing.update(create_completed=False, build_seconds=None)
