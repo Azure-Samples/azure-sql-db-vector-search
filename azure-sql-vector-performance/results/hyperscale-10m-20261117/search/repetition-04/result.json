@@ -1,0 +1,19 @@
+{
+  "run_id": "3672af2f-57a6-4217-a262-2cd5fe9c0529",
+  "repetition": 4,
+  "status": "succeeded",
+  "started_utc": "2026-11-17T12:08:35.539126+00:00",
+  "xe_session": "yfcc_search_3672af2f57a64217a2622cd5fe9c0529",
+  "summary": {
+    "query_count": 1000,
+    "mean_recall": 0.9661000000000001,
+    "p50_ms": 7.1275,
+    "p95_ms": 10.41345,
+    "percentile_method": "linear interpolation at (n - 1) * p (type 7)",
+    "returned_lt_k_count": 0,
+    "returned_lt_k_percent": 0.0,
+    "hot_count": 1000,
+    "read_bearing_count": 0,
+    "hot_unknown_count": 0
+  }
+}

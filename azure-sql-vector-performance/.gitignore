@@ -1,0 +1,6 @@
+/data/
+*.csv
+!/results/hyperscale-10m-20261117/build/result.csv
+!/results/hyperscale-10m-20261117/search/repetition-*/queries.csv
+__pycache__/
+*.py[cod]

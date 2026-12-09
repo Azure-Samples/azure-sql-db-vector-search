@@ -1,0 +1,6 @@
+{
+  "dropped_event_count": 0,
+  "dropped_buffer_count": 0,
+  "largest_event_dropped_size": 0,
+  "pending_buffers": 0
+}

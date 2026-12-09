@@ -1,0 +1,10 @@
+[
+  [
+    {
+      "document_count": 10000000,
+      "selected_query_count": 1000,
+      "validated_gt_depth": 10,
+      "index_name": "yfcc_vector_index"
+    }
+  ]
+]

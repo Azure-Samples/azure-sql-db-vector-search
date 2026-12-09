@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "dataset": "yfcc-images-10M",
+  "metric": "euclidean",
+  "subset": "published sampled corpus",
+  "document_count": 10000000,
+  "dimensions": 1280,
+  "vector_dtype": "float32",
+  "byte_order": "little",
+  "query_count": 100000,
+  "ground_truth_k": 100,
+  "checksum_scope": "local files, unchanged from source",
+  "files": {
+    "queries.bin": {
+      "url": "https://comp21storage.z5.web.core.windows.net/yfcc100m_images/yfcc100m_query_vecs.fbin",
+      "bytes": 512000008,
+      "sha256": "48f7a9228e220da12263e9e3481c4790cd30a9a0cabef2869b3dc45908f2f00c",
+      "rows": 100000,
+      "width": 1280
+    },
+    "groundtruth.bin": {
+      "url": "https://comp21storage.z5.web.core.windows.net/yfcc100m_images/yfcc100m_query_gt100_sampled_10m.bin",
+      "bytes": 80000008,
+      "sha256": "fafcad38f996ee15591ebc9c2d9c88dd8b8d0525933b4b1fed2191583cd4b308",
+      "rows": 100000,
+      "width": 100
+    },
+    "base.bin": {
+      "url": "https://comp21storage.z5.web.core.windows.net/yfcc100m_images/yfcc100m_vecs_sampled_10m.fbin",
+      "bytes": 51200000008,
+      "sha256": "2d51b16f125ac0465f6d52f7e42cf4e508f45ca20e63236d7944f6cdbc2f7d6a",
+      "rows": 10000000,
+      "width": 1280
+    }
+  }
+}
